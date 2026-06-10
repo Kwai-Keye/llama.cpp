@@ -5,6 +5,7 @@
 #include "llama.h"
 #include "chat.h"
 #include "mtmd.h"
+#include "mtmd-helper.h"
 
 #define JSON_ASSERT GGML_ASSERT
 #include <nlohmann/json.hpp>
@@ -252,9 +253,31 @@ llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt,
 // if validate_utf8(text) == text.size(), then the whole text is valid utf8
 size_t validate_utf8(const std::string& text);
 
+struct video_request_params {
+    float    fps_target = 0.0f;
+    int32_t  n_frames = 0;
+    int32_t  min_frames = 0;
+    int32_t  max_frames = 0;
+    int      min_pixels = -1;
+    int      max_pixels = -1;
+    int64_t  video_total_pixels = -1;
+
+    void apply_to(mtmd_helper_video_init_params & vip) const {
+        if (fps_target > 0.0f)       vip.fps_target       = fps_target;
+        if (n_frames > 0)            vip.n_frames         = n_frames;
+        if (min_frames > 0)          vip.min_frames       = min_frames;
+        if (max_frames > 0)          vip.max_frames       = max_frames;
+        if (min_pixels > 0)           vip.min_pixels        = min_pixels;
+        if (max_pixels > 0)           vip.max_pixels        = max_pixels;
+        if (video_total_pixels > 0)   vip.video_total_pixels = video_total_pixels;
+    }
+};
+
 // process mtmd prompt, return the server_tokens containing both text tokens and media chunks
 // if is_placeholder is true, the media chunk will be treated as placeholder for counting tokens; the output tokens are not usable for actual inference (e.g. for submitting a task to server_queue)
-server_tokens process_mtmd_prompt(mtmd_context * mctx, const std::string & prompt, const std::vector<raw_buffer> & files, bool is_placeholder = false);
+server_tokens process_mtmd_prompt(mtmd_context * mctx, const std::string & prompt, const std::vector<raw_buffer> & files,
+                                   const std::vector<mtmd_preprocess_params> & preproc_params = {}, bool is_placeholder = false,
+                                   const std::vector<video_request_params> & video_params = {});
 
 /**
  * break the input "prompt" object into multiple prompt if needed, then tokenize them
@@ -304,7 +327,9 @@ json oaicompat_completion_params_parse(const json & body);
 json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
-    std::vector<raw_buffer> & out_files);
+    std::vector<raw_buffer> & out_files,
+    std::vector<mtmd_preprocess_params> & out_preproc_params,
+    std::vector<video_request_params> & out_video_params);
 
 // TODO: move it to server-task.cpp
 json format_embeddings_response_oaicompat(

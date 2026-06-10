@@ -1264,18 +1264,26 @@ class TensorNameMap:
 
         MODEL_TENSOR.INDEXER_K_NORM: (
             "model.layers.{bid}.self_attn.indexer.k_norm", # DSA
+            "model.layers.{bid}.self_attn.sa_indexer.k_norm", # Keye VL2 DSA
+        ),
+
+        MODEL_TENSOR.INDEXER_Q_NORM: (
+            "model.layers.{bid}.self_attn.sa_indexer.q_norm", # Keye VL2 DSA
         ),
 
         MODEL_TENSOR.INDEXER_PROJ: (
             "model.layers.{bid}.self_attn.indexer.weights_proj", # DSA
+            "model.layers.{bid}.self_attn.sa_indexer.weights_proj", # Keye VL2 DSA
         ),
 
         MODEL_TENSOR.INDEXER_ATTN_K: (
             "model.layers.{bid}.self_attn.indexer.wk", # DSA
+            "model.layers.{bid}.self_attn.sa_indexer.k_proj", # Keye VL2 DSA
         ),
 
         MODEL_TENSOR.INDEXER_ATTN_Q_B: (
             "model.layers.{bid}.self_attn.indexer.wq_b", # DSA
+            "model.layers.{bid}.self_attn.sa_indexer.wq_b", # Keye VL2 DSA
         ),
 
         ############################################################################

@@ -88,6 +88,7 @@
 //
 
 #define TN_POS_EMBD        "%s.position_embd.weight"
+#define TN_PACKING_POS_EMBD "v.packing_position_embd.weight"
 #define TN_CLASS_EMBD      "v.class_embd"
 #define TN_PATCH_EMBD      "v.patch_embd.weight"  // not rename tensor with ".0" postfix for backward compat
 #define TN_PATCH_EMBD_1    "v.patch_embd.weight.1"
@@ -371,6 +372,7 @@ enum projector_type {
     PROJECTOR_TYPE_GRANITE_SPEECH,
     PROJECTOR_TYPE_MIMOVL,
     PROJECTOR_TYPE_GRANITE4_VISION,
+    PROJECTOR_TYPE_KEYEVL2,
     PROJECTOR_TYPE_UNKNOWN,
 };
 
@@ -425,6 +427,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_GRANITE_SPEECH,    "granite_speech"},
     { PROJECTOR_TYPE_MIMOVL,            "mimovl"},
     { PROJECTOR_TYPE_GRANITE4_VISION,   "granite4_vision"},
+    { PROJECTOR_TYPE_KEYEVL2,           "keyevl2_merger"},
 };
 
 static projector_type clip_projector_type_from_string(const std::string & str) {

@@ -512,6 +512,10 @@ static std::string fnv_hash(const uint8_t * data, size_t len) {
 }
 
 mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(mtmd_context * ctx, const unsigned char * buf, size_t len, bool placeholder) {
+    return mtmd_helper_bitmap_init_from_buf_ex(ctx, buf, len, placeholder, mtmd_helper_video_init_params_default());
+}
+
+mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf_ex(mtmd_context * ctx, const unsigned char * buf, size_t len, bool placeholder, mtmd_helper_video_init_params video_params) {
     // calculate the hash if needed
     std::string id;
     mtmd_bitmap * result = nullptr;
@@ -552,8 +556,7 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(mtmd_context * ctx, 
     // last try: load as video
 #ifdef MTMD_VIDEO
     if (!result) {
-        auto params = mtmd_helper_video_init_params_default();
-        auto video_ctx = mtmd_helper_video_init_from_buf(ctx, buf, len, params);
+        auto video_ctx = mtmd_helper_video_init_from_buf(ctx, buf, len, video_params);
         if (!video_ctx) {
             LOG_ERR("%s: failed to decode buffer as either image/audio/video\n", __func__);
             return {nullptr, nullptr};
@@ -642,11 +645,15 @@ bool mtmd_helper_support_video(mtmd_context * ctx) {
 struct mtmd_helper_video {
     mtmd_context * mctx;
     std::string path;
-    std::vector<uint8_t> input_buf; // non-empty when initialized from buffer
+    std::vector<uint8_t> input_buf;
     std::string ffmpeg_bin;
     std::string ffprobe_bin;
-    float fps_target = 0.0f;
+    mtmd_helper_video_init_params params = {};
+    std::vector<int32_t> frame_indices;
+    int32_t computed_n_frames = 0;
+    bool use_index_extraction = false;
     mtmd_helper_video_info info = {};
+    std::string vf_str;
 
     // RAII wrapper for managing subprocess
     struct subprocess_handle {
@@ -703,11 +710,85 @@ struct mtmd_helper_video {
     std::string pending_text; // text queued to be returned before the next frame
     bool        start_emitted = false;
 
-    bool is_buf_input() const {
-        return !input_buf.empty();
+    bool is_buf_input() const { return !input_buf.empty(); }
+
+    static int32_t smart_nframes(const mtmd_helper_video_init_params & p,
+                                  int32_t total_frames, float video_fps, int image_factor) {
+        float fps = p.fps_target > 0.0f ? p.fps_target : video_fps;
+        fps = std::min(fps, video_fps);
+        int fps_nframes = (int)((float)total_frames / video_fps * fps);
+
+        int min_frames_by_pixels = 1;
+        int max_frames_by_pixels = total_frames;
+
+        int eff_min_px = p.min_pixels > 0 ? p.min_pixels : image_factor * image_factor;
+        int eff_max_px = p.max_pixels > 0 ? p.max_pixels : INT_MAX;
+        int64_t eff_total_px = p.video_total_pixels > 0 ? p.video_total_pixels : 0;
+
+        if (eff_min_px > 0 && eff_max_px > 0 && eff_total_px > 0) {
+            min_frames_by_pixels = std::max(1, (int)std::ceil((double)eff_total_px / eff_max_px));
+            max_frames_by_pixels = std::max(1, (int)std::floor((double)eff_total_px / eff_min_px));
+        }
+
+        int max_f = std::min({
+            p.max_frames > 0 ? p.max_frames : max_frames_by_pixels,
+            max_frames_by_pixels,
+            total_frames
+        });
+        int min_f = p.min_frames > 0 ? p.min_frames : 2;
+        min_f = std::max(min_f, min_frames_by_pixels);
+
+        if (p.n_frames > 0) {
+            return std::min(std::max(p.n_frames, min_f), max_f);
+        }
+
+        return std::min(std::max(fps_nframes, min_f), max_f);
     }
 
-    bool probe(float fps_target_arg) {
+    static std::vector<int32_t> linspace_indices(int32_t total_frames, int32_t n_frames) {
+        std::vector<int32_t> indices(n_frames);
+        if (n_frames <= 0 || total_frames <= 0) return indices;
+        if (n_frames == 1) { indices[0] = 0; return indices; }
+        for (int32_t i = 0; i < n_frames; i++) {
+            float idx_f = (float)i * (total_frames - 1) / (n_frames - 1);
+            indices[i] = std::clamp((int32_t)std::round(idx_f), (int32_t)0, total_frames - 1);
+        }
+        return indices;
+    }
+
+    static int calc_max_pixels(int32_t n_frames, int min_pixels, int max_pixels,
+                               int64_t total_pixels, int image_factor) {
+        if (total_pixels <= 0) return max_pixels;
+        int left  = std::max(1, min_pixels / (image_factor * image_factor));
+        int right = std::max(left, max_pixels / (image_factor * image_factor));
+        while (left < right) {
+            int mid = left + (right - left) / 2;
+            int64_t estimated = (int64_t)n_frames * mid * image_factor * image_factor;
+            if (estimated > total_pixels) {
+                right = mid;
+            } else {
+                left = mid + 1;
+            }
+        }
+        return left * image_factor * image_factor;
+    }
+
+    static int64_t get_video_total_pixels_by_duration(float duration, int64_t base_total_pixels) {
+        static bool enable_adaptive = []() {
+            const char * env = getenv("ENABLE_ADAPTIVE_VIDEO_TOKEN");
+            if (!env) return false;
+            std::string val(env);
+            return val != "0" && val != "False" && val != "false";
+        }();
+        if (!enable_adaptive) return base_total_pixels;
+        if (duration <= 259)  return (int64_t)(0.09 * base_total_pixels);
+        if (duration <= 518)  return (int64_t)(0.18 * base_total_pixels);
+        if (duration <= 1036) return (int64_t)(0.36 * base_total_pixels);
+        if (duration <= 2016) return (int64_t)(0.70 * base_total_pixels);
+        return base_total_pixels;
+    }
+
+    bool probe() {
         const char * input_arg = is_buf_input() ? "pipe:0" : path.c_str();
         const char * cmd[] = {
             ffprobe_bin.c_str(),
@@ -776,18 +857,112 @@ struct mtmd_helper_video {
             duration = (float)n_frames_orig / orig_fps;
         }
 
-        fps_target = fps_target_arg > 0.0f ? fps_target_arg : orig_fps;
-        info.width    = width;
-        info.height   = height;
-        info.fps      = fps_target;
-        LOG_DBG("%s: %ux%u fps=%.2f duration=%.2fs n_frames=%d\n",
-                __func__, width, height, fps_target, duration, info.n_frames);
-        info.n_frames = duration > 0.0f ? (int32_t)(duration * fps_target + 0.5f) : -1;
+        int32_t total_frames = n_frames_orig;
+        if (total_frames <= 0 && duration > 0.0f && orig_fps > 0.0f) {
+            total_frames = (int32_t)(duration * orig_fps + 0.5f);
+        }
+
+        
+
+        int64_t eff_total_pixels = params.video_total_pixels;
+        if (eff_total_pixels > 0) {
+            eff_total_pixels = get_video_total_pixels_by_duration(duration, eff_total_pixels);
+        }
+
+        mtmd_helper_video_init_params eff_params = params;
+        if (eff_total_pixels > 0 && params.video_total_pixels > 0) {
+            eff_params.video_total_pixels = eff_total_pixels;
+        }
+
+        computed_n_frames = smart_nframes(eff_params, total_frames, orig_fps, KEYEVL2_IMAGE_FACTOR);
+
+        if (use_index_extraction && computed_n_frames > 0 && total_frames > 0) {
+            frame_indices = linspace_indices(total_frames, computed_n_frames);
+        } else {
+            frame_indices.clear();
+        }
+
+        int eff_min_px = params.min_pixels > 0 ? params.min_pixels : KEYEVL2_IMAGE_FACTOR * KEYEVL2_IMAGE_FACTOR;
+        int eff_max_px = params.max_pixels > 0 ? params.max_pixels : KEYEVL2_MAX_PIXELS;
+        if (eff_total_pixels > 0) {
+            info.max_pixels_per_frame = calc_max_pixels(
+                computed_n_frames, eff_min_px, eff_max_px, eff_total_pixels, KEYEVL2_IMAGE_FACTOR);
+        } else {
+            info.max_pixels_per_frame = -1;
+        }
+
+        info.width               = width;
+        info.height              = height;
+        info.fps                 = orig_fps;
+        info.duration            = duration;
+        info.total_frames        = total_frames;
+        info.n_frames            = computed_n_frames;
+
+        LOG_DBG("%s: %ux%u orig_fps=%.2f duration=%.2fs total_frames=%d -> n_frames=%d max_pixels_per_frame=%d\n",
+                __func__, width, height, orig_fps, duration, total_frames,
+                computed_n_frames, info.max_pixels_per_frame);
+
         frame_buf.resize((size_t)width * height * 3);
         return true;
     }
 
+    bool start_ffmpeg_indexed(const std::vector<int32_t> & indices) {
+        std::vector<const char *> cmd;
+        cmd.push_back(ffmpeg_bin.c_str());
+
+        cmd.push_back("-nostdin");
+        cmd.push_back("-i");
+        cmd.push_back(is_buf_input() ? "cache:pipe:0" : path.c_str());
+
+        std::string select_expr;
+        if ((int32_t)indices.size() > 100) {
+            int stride = info.total_frames / (int32_t)indices.size();
+            if (stride < 1) stride = 1;
+            select_expr = "select='not(mod(n\\," + std::to_string(stride) + "))'";
+        } else {
+            select_expr = "select='";
+            for (size_t i = 0; i < indices.size(); i++) {
+                if (i > 0) select_expr += "+";
+                select_expr += "eq(n\\," + std::to_string(indices[i]) + ")";
+            }
+            select_expr += "'";
+        }
+        vf_str = select_expr;
+        cmd.push_back("-vf");
+        cmd.push_back(vf_str.c_str());
+        cmd.push_back("-vsync");
+        cmd.push_back("vfr");
+
+        cmd.push_back("-f");
+        cmd.push_back("rawvideo");
+        cmd.push_back("-pix_fmt");
+        cmd.push_back("rgb24");
+        cmd.push_back("pipe:1");
+        cmd.push_back("-loglevel");
+        cmd.push_back("error");
+        cmd.push_back(nullptr);
+
+        LOG_DBG("%s: launching (indexed, %zu frames):", __func__, indices.size());
+        for (size_t i = 0; cmd[i]; i++) { LOG_DBG(" %s", cmd[i]); }
+        LOG_DBG("\n");
+
+        int ret = subprocess_create(
+            cmd.data(),
+            subprocess_option_search_user_path | subprocess_option_inherit_environment,
+            &sp.proc);
+
+        sp.alive = (ret == 0);
+        if (sp.alive && is_buf_input()) {
+            sp.start_feeder(input_buf);
+        }
+        return sp.alive;
+    }
+
     bool start_ffmpeg(float seek_seconds) {
+        if (use_index_extraction && !frame_indices.empty()) {
+            return start_ffmpeg_indexed(frame_indices);
+        }
+
         char seek_buf[64];
         char fps_buf[64];
 
@@ -814,8 +989,8 @@ struct mtmd_helper_video {
             cmd.push_back(seek_buf);
         }
 
-        if (fps_target > 0.0f) {
-            snprintf(fps_buf, sizeof(fps_buf), "fps=%.6f", fps_target);
+        if (params.fps_target > 0.0f) {
+            snprintf(fps_buf, sizeof(fps_buf), "fps=%.6f", params.fps_target);
             cmd.push_back("-vf");
             cmd.push_back(fps_buf);
         }
@@ -877,8 +1052,28 @@ struct mtmd_helper_video {
         }
 
         LOG_DBG("%s: frame %d read OK\n", __func__, current_frame);
+        mtmd_bitmap * bm = mtmd_bitmap_init(info.width, info.height, frame_buf.data());
+        if (info.max_pixels_per_frame > 0) {
+            mtmd_preprocess_params pp = mtmd_bitmap_get_preprocess_params(bm);
+            pp.max_pixels = info.max_pixels_per_frame;
+            mtmd_bitmap_set_preprocess_params(bm, &pp);
+        }
+        // timestamp: indexed extraction uses original frame index / fps for accuracy;
+        // non-indexed mode (fps filter) uses uniform distribution over computed_n_frames
+        if (info.duration > 0.0f && computed_n_frames > 0) {
+            float timestamp = (float)current_frame * info.duration / (float)computed_n_frames;
+            mtmd_bitmap_set_timestamp(bm, timestamp);
+        } else if (info.fps > 0.0f) {
+            float timestamp;
+            if (use_index_extraction && current_frame < (int32_t)frame_indices.size()) {
+                timestamp = (float)frame_indices[current_frame] / info.fps;
+            } else {
+                timestamp = (float)current_frame / info.fps;
+            }
+            mtmd_bitmap_set_timestamp(bm, timestamp);
+        }
         current_frame++;
-        return mtmd_bitmap_init(info.width, info.height, frame_buf.data());
+        return bm;
     }
 
     int32_t read_next(mtmd_bitmap ** out_bitmap, char ** out_text) {
@@ -944,8 +1139,30 @@ struct mtmd_helper_video {
 mtmd_helper_video_init_params mtmd_helper_video_init_params_default() {
     return {
         /* fps_target             */ 4.0f,
+        /* n_frames               */ 0,
+        /* min_frames             */ 0,
+        /* max_frames             */ 0,
+        /* min_pixels             */ -1,
+        /* max_pixels             */ -1,
+        /* video_total_pixels     */ -1,
         /* ffmpeg_bin_dir         */ nullptr,
         /* timestamp_interval_ms  */ 5000,
+        /* use_index_extraction   */ false,
+    };
+}
+
+mtmd_helper_video_init_params mtmd_helper_video_init_params_keyevl2_default() {
+    return {
+        /* fps_target             */ 2.0f,
+        /* n_frames               */ 0,
+        /* min_frames             */ 2,
+        /* max_frames             */ 0,
+        /* min_pixels             */ KEYEVL2_MIN_PIXELS,
+        /* max_pixels             */ KEYEVL2_MAX_PIXELS,
+        /* video_total_pixels     */ KEYEVL2_VIDEO_TOTAL_PIXELS,
+        /* ffmpeg_bin_dir         */ nullptr,
+        /* timestamp_interval_ms  */ 0,
+        /* use_index_extraction   */ true,
     };
 }
 
@@ -969,32 +1186,60 @@ static std::string video_resolve_bin(const char * bin_dir, const char * name) {
     return result;
 }
 
+#ifdef MTMD_VIDEO
+static void apply_keyevl2_defaults(mtmd_context * mctx, mtmd_helper_video_init_params & params, mtmd_helper_video * ctx) {
+    if (!mtmd_helper_support_video_timestamp_text(mctx)) return;
+    auto keyevl2_defaults = mtmd_helper_video_init_params_keyevl2_default();
+    if (params.fps_target <= 0.0f)       params.fps_target       = keyevl2_defaults.fps_target;
+    if (params.min_frames <= 0)          params.min_frames       = keyevl2_defaults.min_frames;
+    if (params.min_pixels <= 0)          params.min_pixels        = keyevl2_defaults.min_pixels;
+    if (params.max_pixels <= 0)          params.max_pixels        = keyevl2_defaults.max_pixels;
+    if (params.video_total_pixels <= 0)  params.video_total_pixels = keyevl2_defaults.video_total_pixels;
+    if (!params.use_index_extraction)    params.use_index_extraction = true;
+    params.timestamp_interval_ms = 0;
+    ctx->prompt_start = "";
+}
+
+static mtmd_helper_video * video_init_common(
+        mtmd_context * mctx,
+        mtmd_helper_video_init_params & params,
+        mtmd_helper_video * ctx,
+        const char * probe_err,
+        const char * ffmpeg_err) {
+    ctx->ffmpeg_bin  = video_resolve_bin(params.ffmpeg_bin_dir, "ffmpeg");
+    ctx->ffprobe_bin = video_resolve_bin(params.ffmpeg_bin_dir, "ffprobe");
+
+    apply_keyevl2_defaults(mctx, params, ctx);
+
+    ctx->params              = params;
+    ctx->use_index_extraction = params.use_index_extraction;
+
+    if (!ctx->probe()) {
+        LOG_ERR("%s: %s (is ffprobe in PATH?)\n", __func__, probe_err);
+        return nullptr;
+    }
+
+    if (!ctx->start_ffmpeg(0.0f)) {
+        LOG_ERR("%s: %s (is ffmpeg in PATH?)\n", __func__, ffmpeg_err);
+        return nullptr;
+    }
+
+    return ctx;
+}
+#endif
+
 mtmd_helper_video * mtmd_helper_video_init(
         mtmd_context * mctx,
         const char * path,
         mtmd_helper_video_init_params params) {
 #ifdef MTMD_VIDEO
     auto * ctx = new mtmd_helper_video();
-
-    ctx->mctx                 = mctx;
-    ctx->path                 = path;
-    ctx->ffmpeg_bin           = video_resolve_bin(params.ffmpeg_bin_dir, "ffmpeg");
-    ctx->ffprobe_bin          = video_resolve_bin(params.ffmpeg_bin_dir, "ffprobe");
-    ctx->timestamp_interval_ms = params.timestamp_interval_ms;
-
-    if (!ctx->probe(params.fps_target)) {
-        LOG_ERR("%s: ffprobe failed for '%s' (is ffprobe in PATH?)\n", __func__, path);
-        delete ctx;
-        return nullptr;
-    }
-
-    if (!ctx->start_ffmpeg(0.0f)) {
-        LOG_ERR("%s: failed to start ffmpeg for '%s' (is ffmpeg in PATH?)\n", __func__, path);
-        delete ctx;
-        return nullptr;
-    }
-
-    return ctx;
+    ctx->mctx       = mctx;
+    ctx->path       = path;
+    auto * result = video_init_common(mctx, params, ctx,
+        "ffprobe failed for path", "failed to start ffmpeg for path");
+    if (!result) delete ctx;
+    return result;
 #else
     LOG_ERR("%s: video is not supported in this build (MTMD_VIDEO is set to OFF)\n", __func__);
     return nullptr;
@@ -1007,26 +1252,12 @@ mtmd_helper_video * mtmd_helper_video_init_from_buf(
         mtmd_helper_video_init_params params) {
 #ifdef MTMD_VIDEO
     auto * ctx = new mtmd_helper_video();
-
-    ctx->mctx                  = mctx;
+    ctx->mctx       = mctx;
     ctx->input_buf.assign(buf, buf + len);
-    ctx->ffmpeg_bin            = video_resolve_bin(params.ffmpeg_bin_dir, "ffmpeg");
-    ctx->ffprobe_bin           = video_resolve_bin(params.ffmpeg_bin_dir, "ffprobe");
-    ctx->timestamp_interval_ms = params.timestamp_interval_ms;
-
-    if (!ctx->probe(params.fps_target)) {
-        LOG_ERR("%s: ffprobe failed on buffer (is ffprobe in PATH?)\n", __func__);
-        delete ctx;
-        return nullptr;
-    }
-
-    if (!ctx->start_ffmpeg(0.0f)) {
-        LOG_ERR("%s: failed to start ffmpeg on buffer (is ffmpeg in PATH?)\n", __func__);
-        delete ctx;
-        return nullptr;
-    }
-
-    return ctx;
+    auto * result = video_init_common(mctx, params, ctx,
+        "ffprobe failed on buffer", "failed to start ffmpeg on buffer");
+    if (!result) delete ctx;
+    return result;
 #else
     LOG_ERR("%s: video is not supported in this build (MTMD_VIDEO is set to OFF)\n", __func__);
     return nullptr;
@@ -1046,6 +1277,14 @@ void mtmd_helper_video_free(mtmd_helper_video * ctx) {
 mtmd_helper_video_info mtmd_helper_video_get_info(const mtmd_helper_video * ctx) {
 #ifdef MTMD_VIDEO
     return ctx->info;
+#else
+    GGML_ASSERT(false && "video is not supported in this build (MTMD_VIDEO is set to OFF)");
+#endif
+}
+
+int mtmd_helper_video_get_max_pixels_per_frame(const mtmd_helper_video * ctx) {
+#ifdef MTMD_VIDEO
+    return ctx->info.max_pixels_per_frame;
 #else
     GGML_ASSERT(false && "video is not supported in this build (MTMD_VIDEO is set to OFF)");
 #endif

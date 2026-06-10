@@ -54,6 +54,9 @@ MTMD_API struct mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(mtm
 // this function is thread-safe
 MTMD_API struct mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(mtmd_context * ctx, const unsigned char * buf, size_t len, bool placeholder);
 
+// same as above, but with custom video init params (e.g. fps_target)
+MTMD_API struct mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf_ex(mtmd_context * ctx, const unsigned char * buf, size_t len, bool placeholder, struct mtmd_helper_video_init_params video_params);
+
 // helper to count the total number of tokens from a list of chunks, useful to keep track of KV cache
 MTMD_API size_t mtmd_helper_get_n_tokens(const mtmd_input_chunks * chunks);
 
@@ -119,18 +122,30 @@ MTMD_API int32_t mtmd_helper_decode_image_chunk(mtmd_context * ctx,
 struct mtmd_helper_video_info {
     uint32_t width;
     uint32_t height;
-    float    fps;      // effective fps (fps_target if set, else original video fps)
-    int32_t  n_frames; // estimated total frames at effective fps (-1 if unknown)
+    float    fps;                  // original video fps
+    int32_t  n_frames;             // computed n_frames (after smart_nframes)
+    float    duration;             // video duration in seconds (-1 if unknown)
+    int32_t  total_frames;         // total frames in original video (from ffprobe)
+    int      max_pixels_per_frame; // computed per-frame max_pixels (-1 if not applicable)
 };
 
 struct mtmd_helper_video_init_params {
-    float fps_target;            // desired output fps; <= 0 means use the video's native fps, defaulted to 4.0f
-    const char * ffmpeg_bin_dir; // directory containing ffmpeg/ffprobe binaries; NULL means search PATH
-    int64_t timestamp_interval_ms; // interval for adding timestamp as text chunk (example: "[10m50.5s]"); <= 0 means no timestamp, defaulted to 5000ms
-    // TODO @ngxson : allow "placeholder" bitmap output for counting tokens
+    float    fps_target;            // desired output fps; <= 0 means use the video's native fps
+    int32_t  n_frames;             // explicit frame count; <= 0 means compute from fps
+    int32_t  min_frames;           // minimum number of frames; <= 0 means default (2)
+    int32_t  max_frames;           // maximum number of frames; <= 0 means unlimited
+    int      min_pixels;            // min pixels per video frame; <= 0 means model default
+    int      max_pixels;            // max pixels per video frame; <= 0 means model default
+    int64_t  video_total_pixels;    // total pixel budget for all frames; <= 0 means legacy mode
+    const char * ffmpeg_bin_dir;    // directory containing ffmpeg/ffprobe binaries; NULL means search PATH
+    int64_t  timestamp_interval_ms; // interval for timestamp text chunks; <= 0 means disabled
+    bool     use_index_extraction;  // true = select filter (linspace); false = fps filter
 };
 
 MTMD_API struct mtmd_helper_video_init_params mtmd_helper_video_init_params_default(void);
+MTMD_API struct mtmd_helper_video_init_params mtmd_helper_video_init_params_keyevl2_default(void);
+
+MTMD_API int mtmd_helper_video_get_max_pixels_per_frame(const mtmd_helper_video * ctx);
 
 // returns NULL on failure (ffprobe not found, file unreadable, etc.)
 MTMD_API mtmd_helper_video * mtmd_helper_video_init(
@@ -178,6 +193,15 @@ struct mtmd_helper_video_deleter {
 using video_ptr = std::unique_ptr<mtmd_helper_video, mtmd_helper_video_deleter>;
 
 } // namespace mtmd_helper
+
+// KeyeVL2 video constants
+constexpr int    KEYEVL2_IMAGE_FACTOR       = 28;
+constexpr int    KEYEVL2_MIN_PATCHES        = 64;
+constexpr int    KEYEVL2_MAX_PATCHES        = 256;
+constexpr int    KEYEVL2_MIN_PIXELS         = KEYEVL2_MIN_PATCHES * KEYEVL2_IMAGE_FACTOR * KEYEVL2_IMAGE_FACTOR;
+constexpr int    KEYEVL2_MAX_PIXELS         = KEYEVL2_MAX_PATCHES * KEYEVL2_IMAGE_FACTOR * KEYEVL2_IMAGE_FACTOR;
+constexpr int64_t KEYEVL2_VIDEO_TOTAL_PIXELS = 7208960;
+
 #endif
 
 #endif

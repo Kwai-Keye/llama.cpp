@@ -70,6 +70,8 @@ void clip_free(struct clip_ctx * ctx);
 // TODO: should be enum, not string
 const char * clip_patch_merge_type(const struct clip_ctx * ctx);
 
+void clip_set_image_max_pixels(struct clip_ctx * ctx, int32_t max_pixels);
+
 int clip_n_output_tokens(const clip_ctx * ctx, const clip_image_f32 * img);
 
 // for M-RoPE, this will be the number of token positions in X and Y directions

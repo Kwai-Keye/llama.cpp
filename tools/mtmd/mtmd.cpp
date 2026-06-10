@@ -39,6 +39,11 @@ struct mtmd_bitmap {
     mtmd_bitmap_lazy_callback lazy_callback = nullptr;
     void * lazy_user_data = nullptr;
 
+    // per-image preprocessing parameters override
+    mtmd_preprocess_params preproc_params = {};
+
+    float timestamp = -1.0f; // frame timestamp in seconds (for video frames)
+
     mtmd_bitmap(const unsigned char * data, uint32_t nx, uint32_t ny)
         : nx(nx), ny(ny), is_audio(false) {
         if (data) {
@@ -88,6 +93,7 @@ enum mtmd_pos_type {
 struct mtmd_image_tokens {
     uint32_t nx = 0; // number of tokens in x direction
     uint32_t ny = 0; // number of tokens in y direction
+    uint32_t n_frames = 1; // number of video frames (1 for single image)
     mtmd_pos_type pos = MTMD_POS_TYPE_NORMAL;
     uint32_t image_idx = 0; // 0-based position of this image among image chunks in the prompt(used by pos == MTMD_POS_TYPE_HUNYUANVL)
     uint32_t n_temporal_merge = 1; // for qwen-vl style temporal merge
@@ -110,6 +116,7 @@ struct mtmd_image_tokens {
     }
     clip_image_f32_batch batch_f32; // preprocessed image patches
     std::string id; // optional user-defined ID, useful for KV cache tracking
+    std::vector<float> timestamps; // per-frame timestamps in seconds (for video frames)
 
     // true if one of entries in batch_f32 is a placeholder
     bool is_placeholder() const {
@@ -129,11 +136,13 @@ struct mtmd_image_tokens {
         return mtmd_image_tokens{
             nx,
             ny,
+            n_frames,
             pos,
             image_idx,
             n_temporal_merge,
             batch_f32.clone(),
-            id
+            id,
+            timestamps,
         };
     }
 };
@@ -602,6 +611,12 @@ struct mtmd_context {
                     img_end = "<|end_of_image|>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
                 } break;
+            case PROJECTOR_TYPE_KEYEVL2:
+                {
+                    img_beg = "<|vision_start|>";
+                    img_end = "<|vision_end|>";
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
+                } break;
             case PROJECTOR_TYPE_PADDLEOCR:
                 {
                     // <|IMAGE_START|> ... (image embeddings) ... <|IMAGE_END|>
@@ -926,8 +941,8 @@ struct mtmd_tokenizer {
             GGML_ASSERT(n_merge_frames <= 2 && "we only support merging maximum 2 images for now; open an issue if this model supports merging more");
         }
 
-        // Build merged_bitmaps: each entry is a group of 1 or 2 bitmaps.
-        // For consecutive mergeable bitmap parts, merge them and collapse the second part out of this->parts.
+        // Build merged_bitmaps: each entry is a group of bitmaps.
+        // For consecutive mergeable bitmap parts, merge them and collapse subsequent parts out of this->parts.
         std::vector<std::vector<const mtmd_bitmap *>> merged_bitmaps;
         if (n_merge_frames > 1) {
             for (size_t i = 0; i < parts.size(); ++i) {
@@ -946,6 +961,34 @@ struct mtmd_tokenizer {
                 }
                 LOG_DBG("%s: no merging for part index %zu\n", __func__, i);
                 merged_bitmaps.push_back({parts[i].bitmap});
+            }
+        } else if (ctx->proj_type_v() == PROJECTOR_TYPE_KEYEVL2) {
+            // merge all consecutive video bitmaps into one group
+            // so that add_media() can process them with per-frame IMAGE chunks
+            // also collapse parts: keep only the first bitmap marker, remove the rest
+            std::vector<const mtmd_bitmap *> video_group;
+            for (size_t pi = 0; pi < parts.size(); ++pi) {
+                if (parts[pi].bitmap != nullptr) {
+                    video_group.push_back(parts[pi].bitmap);
+                }
+            }
+            if (!video_group.empty()) {
+                merged_bitmaps.push_back(std::move(video_group));
+                // remove all bitmap parts except the first one
+                bool first_bitmap = true;
+                parts.erase(
+                    std::remove_if(parts.begin(), parts.end(),
+                        [&first_bitmap](const part & p) -> bool {
+                            if (p.bitmap != nullptr) {
+                                if (first_bitmap) {
+                                    first_bitmap = false;
+                                    return false; // keep first
+                                }
+                                return true; // remove rest
+                            }
+                            return false;
+                        }),
+                    parts.end());
             }
         } else {
             for (const auto & p : parts) {
@@ -1057,191 +1100,282 @@ struct mtmd_tokenizer {
                 add_text(ctx->img_beg, true); // add image begin token
             }
 
-            // TODO @ngxson : this is quite hacky because preprocessor only support batch with one single element, that need to be fixed in the future (e.g. by changing the preprocessor interface always take single input)
+            // for KeyeVL2 multi-frame video, process each frame independently
+            // with per-frame timestamp text, matching the sglang M-RoPE position layout
+            const bool keyevl2_video = bitmaps.size() > 1 && ctx->proj_type_v() == PROJECTOR_TYPE_KEYEVL2;
 
-            mtmd_image_preproc_out preproc_out;
+            if (keyevl2_video) {
+                // save original image_max_pixels to restore after video frame processing
+                const int32_t orig_max_pixels = clip_get_hparams(ctx->ctx_v)->image_max_pixels;
 
-            for (const auto * bmp : bitmaps) {
-                // sanity check
-                GGML_ASSERT(!bmp->is_audio);
-                GGML_ASSERT(ctx->image_preproc != nullptr);
-                if (bmp->nx <= 0 || bmp->ny <= 0) {
-                    LOG_ERR("%s: error: invalid bitmap dimensions: nx = %d, ny = %d\n",
-                            __func__, bmp->nx, bmp->ny);
-                    return 2;
-                }
+                for (size_t fi = 0; fi < bitmaps.size(); fi++) {
+                    const auto * bmp = bitmaps[fi];
 
-                // convert mtmd_bitmap to clip_image_u8
-                clip_image_u8 img_u8;
-                img_u8.set_size(
-                    {(int)bmp->nx, (int)bmp->ny},
-                    bmp->is_placeholder());
-                img_u8.cpy_buf(bmp->get_ro_buf());
-
-                // preprocess image
-                mtmd_image_preproc_out tmp_preproc_out = ctx->image_preproc->preprocess(img_u8);
-
-                // move entries and grid dimensions to the "global" preproc_out
-                for (auto & entry : tmp_preproc_out.entries) {
-                    preproc_out.entries.emplace_back(std::move(entry));
-                }
-
-                // for llava-uhd style, we need to handle grid too
-                // we don't care about overwriting these values for now because the case where bitmaps.size() > 1 is only for frame merging (qwen-vl), not supported by llava-uhd
-                if ((tmp_preproc_out.grid_x > 0 && tmp_preproc_out.grid_y > 0)
-                        || tmp_preproc_out.has_overview()) {
-                    GGML_ASSERT(bitmaps.size() == 1);
-                    preproc_out.grid_x = tmp_preproc_out.grid_x;
-                    preproc_out.grid_y = tmp_preproc_out.grid_y;
-                    preproc_out.overview = std::move(tmp_preproc_out.overview);
-                }
-            }
-
-            LOG_DBG("%s: preproc_out has %zu entries, grid_x = %d, grid_y = %d, has_overview = %d\n",
-                    __func__, preproc_out.entries.size(), preproc_out.grid_x, preproc_out.grid_y,
-                    preproc_out.has_overview() ? 1 : 0);
-
-            // handle llava-uhd style preprocessing
-            // (output either a grid, or overview-only)
-            const bool has_tiling_grid = (preproc_out.grid_x > 0 && preproc_out.grid_y > 0)
-                || preproc_out.has_overview();
-
-            if (has_tiling_grid) {
-                // [QWEN_VIDEO] we do not support "frame merging" for llama-uhd style, so no batching for now
-                GGML_ASSERT(bitmaps.size() == 1);
-
-                const int n_col = preproc_out.grid_x;
-                const int n_row = preproc_out.grid_y;
-
-                // split batch into chunks of single images
-                auto chunks = split_batch_to_chunk(std::move(preproc_out), bitmaps[0]->id);
-                GGML_ASSERT(chunks.size() > 0);
-
-                // NOTE: preproc_out is invalidated after this point, do not use it anymore
-
-                // split_batch_to_chunk must always put the overview image first
-                auto ov_chunk = std::move(chunks.front());
-                chunks.erase(chunks.begin());
-
-                // add overview image (first)
-                if (ctx->ov_img_first) {
-                    add_text(ctx->tok_ov_img_start);
-                    cur.entries.emplace_back(std::move(ov_chunk));
-                    add_text(ctx->tok_ov_img_end);
-                }
-
-                // add slices (or tiles)
-                if (!chunks.empty()) {
-                    GGML_ASSERT((int)chunks.size() == n_row * n_col);
-                    add_text(ctx->tok_slices_start);
-                    for (int y = 0; y < n_row; y++) {
-                        for (int x = 0; x < n_col; x++) {
-                            const bool is_last_in_row = (x == n_col - 1);
-                            if (!ctx->tok_sli_img_start.empty()) {
-                                add_text(ctx->tok_sli_img_start);
-                            } else if (!ctx->sli_img_start_tmpl.empty()) {
-                                // If using a template to preceed a slice image
-                                const size_t sz = std::snprintf(nullptr, 0, ctx->sli_img_start_tmpl.c_str(), y+1, x+1) + 1;
-                                std::unique_ptr<char[]> buf(new char[sz]);
-                                std::snprintf(buf.get(), sz, ctx->sli_img_start_tmpl.c_str(), y+1, x+1);
-                                add_text(std::string(buf.get(), buf.get() + sz - 1), true);
-                            }
-
-                            auto & curr_chunk = chunks[y * n_col + x];
-                            auto & curr_batch = curr_chunk.tokens_image->batch_f32;
-                            if (curr_batch.entries.size() != 1) {
-                                throw std::runtime_error(string_format("%s: expect 1 image in batch_f32", __func__));
-                            }
-
-                            LOG_DBG("%s: adding slice image at row %d col %d\n", __func__, y, x);
-                            cur.entries.emplace_back(std::move(curr_chunk));
-
-                            add_text(ctx->tok_sli_img_end);
-                            if (!is_last_in_row) {
-                                add_text(ctx->tok_sli_img_mid);
-                            }
-                        }
-                        if ((y != n_row - 1 || ctx->tok_row_end_trail)) {
-                            add_text(ctx->tok_row_end);
-                        }
+                    // insert per-frame timestamp text before each frame
+                    if (bmp->timestamp >= 0.0f) {
+                        int total_seconds = (int)bmp->timestamp;
+                        int h = total_seconds / 3600;
+                        int m = (total_seconds % 3600) / 60;
+                        int s = total_seconds % 60;
+                        char buf[32];
+                        snprintf(buf, sizeof(buf), "<|frame|><%02d:%02d:%02d>", h, m, s);
+                        add_text(buf, true);
+                    } else {
+                        add_text("<|frame|>", true);
                     }
-                    add_text(ctx->tok_slices_end);
-                }
 
-                // add overview image (last)
-                if (!ctx->ov_img_first) {
-                    add_text(ctx->tok_ov_img_start);
-                    cur.entries.emplace_back(std::move(ov_chunk));
-                    add_text(ctx->tok_ov_img_end);
-                }
+                    // dynamically set max_pixels per frame from bitmap preproc_params
+                    auto bmp_pp = mtmd_bitmap_get_preprocess_params(bmp);
+                    if (bmp_pp.max_pixels > 0) {
+                        clip_set_image_max_pixels(ctx->ctx_v, bmp_pp.max_pixels);
+                    }
 
+                    // preprocess this single frame
+                    clip_image_u8 img_u8;
+                    img_u8.set_size({(int)bmp->nx, (int)bmp->ny}, bmp->is_placeholder());
+                    img_u8.cpy_buf(bmp->get_ro_buf());
+
+                    mtmd_image_preproc_out tmp_preproc_out = ctx->image_preproc->preprocess(img_u8);
+
+                    // restore original max_pixels after preprocess
+                    if (bmp_pp.max_pixels > 0) {
+                        clip_set_image_max_pixels(ctx->ctx_v, orig_max_pixels);
+                    }
+
+                    if (tmp_preproc_out.entries.size() == 0) {
+                        LOG_ERR("%s: no image tokens produced by preprocessor for video frame %zu\n", __func__, fi);
+                        return 2;
+                    }
+
+                    size_t n_tokens = 0;
+                    for (auto & e : tmp_preproc_out.entries) {
+                        n_tokens += clip_n_output_tokens(ctx->ctx_v, &e);
+                    }
+
+                    mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
+                    image_tokens->n_temporal_merge = clip_model_n_temporal_merge(ctx->ctx_v);
+                    image_tokens->n_frames = 1;
+                    image_tokens->timestamps.push_back(bmp->timestamp);
+
+                    if (mtmd_decode_use_mrope(ctx)) {
+                        image_tokens->nx = clip_n_output_tokens_x(ctx->ctx_v, &tmp_preproc_out.entries[0]);
+                        image_tokens->ny = clip_n_output_tokens_y(ctx->ctx_v, &tmp_preproc_out.entries[0]);
+                    } else {
+                        image_tokens->nx = n_tokens;
+                        image_tokens->ny = 1;
+                    }
+                    image_tokens->pos = ctx->pos_type;
+
+                    clip_image_f32_batch batch_f32;
+                    batch_f32.is_audio = false;
+                    batch_f32.entries = std::move(tmp_preproc_out.entries);
+                    image_tokens->batch_f32 = std::move(batch_f32);
+                    image_tokens->id = bmp->id;
+
+                    LOG_DBG("%s: keyevl2 video frame %zu: nx=%d ny=%d n_tokens=%zu\n",
+                             __func__, fi, image_tokens->nx, image_tokens->ny, n_tokens);
+
+                    mtmd_input_chunk chunk{
+                        MTMD_INPUT_CHUNK_TYPE_IMAGE,
+                        {},
+                        std::move(image_tokens),
+                        nullptr,
+                    };
+                    cur.entries.emplace_back(std::move(chunk));
+                }
             } else {
+                mtmd_image_preproc_out preproc_out;
 
-                if (preproc_out.entries.size() == 0) {
-                    LOG_ERR("%s: no image tokens produced by preprocessor (ref: https://github.com/ggml-org/llama.cpp/pull/24769)\n", __func__);
-                    return 2;
-                }
+                for (const auto * bmp : bitmaps) {
+                    // sanity check
+                    GGML_ASSERT(!bmp->is_audio);
+                    GGML_ASSERT(ctx->image_preproc != nullptr);
+                    if (bmp->nx <= 0 || bmp->ny <= 0) {
+                        LOG_ERR("%s: error: invalid bitmap dimensions: nx = %d, ny = %d\n",
+                                __func__, bmp->nx, bmp->ny);
+                        return 2;
+                    }
 
-                size_t n_tokens = 0;
-                for (auto & e : preproc_out.entries) {
-                    n_tokens += clip_n_output_tokens(ctx->ctx_v, &e);
-                    if (clip_model_n_temporal_merge(ctx->ctx_v) == 2) {
-                        // [QWEN_VIDEO] pair input is merged to the same embd, so only count as one image
-                        break;
+                    // convert mtmd_bitmap to clip_image_u8
+                    clip_image_u8 img_u8;
+                    img_u8.set_size(
+                        {(int)bmp->nx, (int)bmp->ny},
+                        bmp->is_placeholder());
+                    img_u8.cpy_buf(bmp->get_ro_buf());
+
+                    // preprocess image
+                    mtmd_image_preproc_out tmp_preproc_out = ctx->image_preproc->preprocess(img_u8);
+
+                    // move entries and grid dimensions to the "global" preproc_out
+                    for (auto & entry : tmp_preproc_out.entries) {
+                        preproc_out.entries.emplace_back(std::move(entry));
+                    }
+
+                    // for llava-uhd style, we need to handle grid too
+                    // we don't care about overwriting these values for now because the case where bitmaps.size() > 1 is only for frame merging (qwen-vl), not supported by llava-uhd
+                    if ((tmp_preproc_out.grid_x > 0 && tmp_preproc_out.grid_y > 0)
+                            || tmp_preproc_out.has_overview()) {
+                        GGML_ASSERT(bitmaps.size() == 1);
+                        preproc_out.grid_x = tmp_preproc_out.grid_x;
+                        preproc_out.grid_y = tmp_preproc_out.grid_y;
+                        preproc_out.overview = std::move(tmp_preproc_out.overview);
                     }
                 }
 
-                mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
+                LOG_DBG("%s: preproc_out has %zu entries, grid_x = %d, grid_y = %d, has_overview = %d\n",
+                        __func__, preproc_out.entries.size(), preproc_out.grid_x, preproc_out.grid_y,
+                        preproc_out.has_overview() ? 1 : 0);
 
-                // [QWEN_VIDEO] improve this in the future
-                image_tokens->n_temporal_merge = clip_model_n_temporal_merge(ctx->ctx_v);
+                // handle llava-uhd style preprocessing
+                // (output either a grid, or overview-only)
+                const bool has_tiling_grid = (preproc_out.grid_x > 0 && preproc_out.grid_y > 0)
+                    || preproc_out.has_overview();
 
-                if (mtmd_decode_use_mrope(ctx)) {
-                    // for Qwen2VL, we need this information for M-RoPE decoding positions
-                    image_tokens->nx = clip_n_output_tokens_x(ctx->ctx_v, &preproc_out.entries[0]);
-                    image_tokens->ny = clip_n_output_tokens_y(ctx->ctx_v, &preproc_out.entries[0]);
+                if (has_tiling_grid) {
+                    // [QWEN_VIDEO] we do not support "frame merging" for llama-uhd style, so no batching for now
+                    GGML_ASSERT(bitmaps.size() == 1);
+
+                    const int n_col = preproc_out.grid_x;
+                    const int n_row = preproc_out.grid_y;
+
+                    // split batch into chunks of single images
+                    auto chunks = split_batch_to_chunk(std::move(preproc_out), bitmaps[0]->id);
+                    GGML_ASSERT(chunks.size() > 0);
+
+                    // NOTE: preproc_out is invalidated after this point, do not use it anymore
+
+                    // split_batch_to_chunk must always put the overview image first
+                    auto ov_chunk = std::move(chunks.front());
+                    chunks.erase(chunks.begin());
+
+                    // add overview image (first)
+                    if (ctx->ov_img_first) {
+                        add_text(ctx->tok_ov_img_start);
+                        cur.entries.emplace_back(std::move(ov_chunk));
+                        add_text(ctx->tok_ov_img_end);
+                    }
+
+                    // add slices (or tiles)
+                    if (!chunks.empty()) {
+                        GGML_ASSERT((int)chunks.size() == n_row * n_col);
+                        add_text(ctx->tok_slices_start);
+                        for (int y = 0; y < n_row; y++) {
+                            for (int x = 0; x < n_col; x++) {
+                                const bool is_last_in_row = (x == n_col - 1);
+                                if (!ctx->tok_sli_img_start.empty()) {
+                                    add_text(ctx->tok_sli_img_start);
+                                } else if (!ctx->sli_img_start_tmpl.empty()) {
+                                    // If using a template to preceed a slice image
+                                    const size_t sz = std::snprintf(nullptr, 0, ctx->sli_img_start_tmpl.c_str(), y+1, x+1) + 1;
+                                    std::unique_ptr<char[]> buf(new char[sz]);
+                                    std::snprintf(buf.get(), sz, ctx->sli_img_start_tmpl.c_str(), y+1, x+1);
+                                    add_text(std::string(buf.get(), buf.get() + sz - 1), true);
+                                }
+
+                                auto & curr_chunk = chunks[y * n_col + x];
+                                auto & curr_batch = curr_chunk.tokens_image->batch_f32;
+                                if (curr_batch.entries.size() != 1) {
+                                    throw std::runtime_error(string_format("%s: expect 1 image in batch_f32", __func__));
+                                }
+
+                                LOG_DBG("%s: adding slice image at row %d col %d\n", __func__, y, x);
+                                cur.entries.emplace_back(std::move(curr_chunk));
+
+                                add_text(ctx->tok_sli_img_end);
+                                if (!is_last_in_row) {
+                                    add_text(ctx->tok_sli_img_mid);
+                                }
+                            }
+                            if ((y != n_row - 1 || ctx->tok_row_end_trail)) {
+                                add_text(ctx->tok_row_end);
+                            }
+                        }
+                        add_text(ctx->tok_slices_end);
+                    }
+
+                    // add overview image (last)
+                    if (!ctx->ov_img_first) {
+                        add_text(ctx->tok_ov_img_start);
+                        cur.entries.emplace_back(std::move(ov_chunk));
+                        add_text(ctx->tok_ov_img_end);
+                    }
+
                 } else {
-                    // other models, we only need the total number of tokens
-                    image_tokens->nx = n_tokens;
-                    image_tokens->ny = 1;
+
+                    if (preproc_out.entries.size() == 0) {
+                        LOG_ERR("%s: no image tokens produced by preprocessor (ref: https://github.com/ggml-org/llama.cpp/pull/24769)\n", __func__);
+                        return 2;
+                    }
+
+                    size_t n_tokens = 0;
+                    for (auto & e : preproc_out.entries) {
+                        n_tokens += clip_n_output_tokens(ctx->ctx_v, &e);
+                        if (clip_model_n_temporal_merge(ctx->ctx_v) == 2) {
+                            // [QWEN_VIDEO] pair input is merged to the same embd, so only count as one image
+                            break;
+                        }
+                    }
+
+                    mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
+
+                    // [QWEN_VIDEO] improve this in the future
+                    image_tokens->n_temporal_merge = clip_model_n_temporal_merge(ctx->ctx_v);
+
+                    // for multi-frame video, record the number of frames
+                    image_tokens->n_frames = bitmaps.size();
+
+                    // collect per-frame timestamps
+                    for (const auto * bmp : bitmaps) {
+                        image_tokens->timestamps.push_back(bmp->timestamp);
+                    }
+
+                    if (mtmd_decode_use_mrope(ctx)) {
+                        // for Qwen2VL, we need this information for M-RoPE decoding positions
+                        image_tokens->nx = clip_n_output_tokens_x(ctx->ctx_v, &preproc_out.entries[0]);
+                        image_tokens->ny = clip_n_output_tokens_y(ctx->ctx_v, &preproc_out.entries[0]);
+                    } else {
+                        // other models, we only need the total number of tokens
+                        image_tokens->nx = n_tokens;
+                        image_tokens->ny = 1;
+                    }
+                    image_tokens->pos = ctx->pos_type;
+                    // HunyuanVL wraps the image grid with BOI/EOI and adds one newline per row,
+                    // and uses XD-RoPE (dim-3 = image index). Override the position type so that
+                    // n_tokens() and mtmd_image_tokens_get_decoder_pos pick the HunyuanVL layout.
+                    if (ctx->proj_type_v() == PROJECTOR_TYPE_HUNYUANVL) {
+                        image_tokens->pos       = MTMD_POS_TYPE_HUNYUANVL;
+                        image_tokens->image_idx = n_images_added;
+                        GGML_ASSERT(n_tokens == (size_t)image_tokens->n_tokens());
+                    }
+
+                    clip_image_f32_batch batch_f32;
+                    batch_f32.is_audio = false;
+                    batch_f32.entries = std::move(preproc_out.entries);
+                    // do NOT use preproc_out from this point on, it's moved
+
+                    image_tokens->batch_f32 = std::move(batch_f32);
+                    image_tokens->id = bitmaps[0]->id; // optional
+
+                    LOG_DBG("image_tokens->nx = %d\n", image_tokens->nx);
+                    LOG_DBG("image_tokens->ny = %d\n", image_tokens->ny);
+                    LOG_DBG("batch_f32 size = %d\n", (int)image_tokens->batch_f32.entries.size());
+
+                    mtmd_input_chunk chunk{
+                        MTMD_INPUT_CHUNK_TYPE_IMAGE,
+                        {}, // text tokens
+                        std::move(image_tokens),
+                        nullptr, // audio tokens
+                    };
+                    cur.entries.emplace_back(std::move(chunk));
                 }
-                image_tokens->pos = ctx->pos_type;
-                // HunyuanVL wraps the image grid with BOI/EOI and adds one newline per row,
-                // and uses XD-RoPE (dim-3 = image index). Override the position type so that
-                // n_tokens() and mtmd_image_tokens_get_decoder_pos pick the HunyuanVL layout.
-                if (ctx->proj_type_v() == PROJECTOR_TYPE_HUNYUANVL) {
-                    image_tokens->pos       = MTMD_POS_TYPE_HUNYUANVL;
-                    image_tokens->image_idx = n_images_added;
-                    GGML_ASSERT(n_tokens == (size_t)image_tokens->n_tokens());
-                }
-
-                clip_image_f32_batch batch_f32;
-                batch_f32.is_audio = false;
-                batch_f32.entries = std::move(preproc_out.entries);
-                // do NOT use preproc_out from this point on, it's moved
-
-                image_tokens->batch_f32 = std::move(batch_f32);
-                image_tokens->id = bitmaps[0]->id; // optional
-
-                LOG_DBG("image_tokens->nx = %d\n", image_tokens->nx);
-                LOG_DBG("image_tokens->ny = %d\n", image_tokens->ny);
-                LOG_DBG("batch_f32 size = %d\n", (int)image_tokens->batch_f32.entries.size());
-
-                mtmd_input_chunk chunk{
-                    MTMD_INPUT_CHUNK_TYPE_IMAGE,
-                    {}, // text tokens
-                    std::move(image_tokens),
-                    nullptr, // audio tokens
-                };
-                cur.entries.emplace_back(std::move(chunk));
-            }
-
-            if (!ctx->img_end.empty()) {
-                add_text(ctx->img_end, true); // add image end token
             }
 
             // advance image-chunk counter so the next image gets the next XD-RoPE dim-3 slot
             n_images_added++;
+
+            if (!ctx->img_end.empty()) {
+                add_text(ctx->img_end, true); // add image end token
+            }
 
         } else {
             // handle audio
@@ -1455,12 +1589,13 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
         return 1;
     }
 
+    const auto & batch = image_tokens->batch_f32;
+
     bool ok = clip_image_batch_encode(
         ctx_clip,
         ctx->n_threads,
-        &image_tokens->batch_f32,
+        &batch,
         out_embd);
-
     return ok ? 0 : 1;
 }
 
@@ -1698,6 +1833,10 @@ const char * mtmd_get_marker(const mtmd_context * ctx) {
     return ctx->media_marker.c_str();
 }
 
+bool mtmd_helper_support_video_timestamp_text(const mtmd_context * ctx) {
+    return ctx->proj_type_v() == PROJECTOR_TYPE_KEYEVL2;
+}
+
 //
 // public API functions
 //
@@ -1757,6 +1896,30 @@ void mtmd_bitmap_set_id(mtmd_bitmap * bitmap, const char * id) {
     } else {
         bitmap->id.clear();
     }
+}
+
+mtmd_preprocess_params mtmd_preprocess_params_default(void) {
+    return {-1, -1, -1};
+}
+
+mtmd_preprocess_params mtmd_bitmap_get_preprocess_params(const mtmd_bitmap * bitmap) {
+    return bitmap->preproc_params;
+}
+
+void mtmd_bitmap_set_preprocess_params(mtmd_bitmap * bitmap, const mtmd_preprocess_params * params) {
+    if (params) {
+        bitmap->preproc_params = *params;
+    } else {
+        bitmap->preproc_params = mtmd_preprocess_params_default();
+    }
+}
+
+float mtmd_bitmap_get_timestamp(const mtmd_bitmap * bitmap) {
+    return bitmap->timestamp;
+}
+
+void mtmd_bitmap_set_timestamp(mtmd_bitmap * bitmap, float timestamp) {
+    bitmap->timestamp = timestamp;
 }
 
 mtmd_bitmap * mtmd_bitmap_init_lazy(mtmd_context * ctx,
@@ -1900,10 +2063,19 @@ mtmd_decoder_pos mtmd_image_tokens_get_decoder_pos(const mtmd_image_tokens * ima
     switch (image_tokens->pos) {
         case MTMD_POS_TYPE_MROPE:
             {
-                pos.t = pos_0;
-                pos.x = pos_0 + (i % image_tokens->nx);
-                pos.y = pos_0 + (i / image_tokens->nx);
-                pos.z = 0; // unused for now
+                if (image_tokens->n_frames > 1) {
+                    uint32_t frame_idx  = i / (image_tokens->nx * image_tokens->ny);
+                    uint32_t spatial_i  = i % (image_tokens->nx * image_tokens->ny);
+                    pos.t = pos_0 + frame_idx;
+                    pos.x = pos_0 + (spatial_i % image_tokens->nx);
+                    pos.y = pos_0 + (spatial_i / image_tokens->nx);
+                    pos.z = 0;
+                } else {
+                    pos.t = pos_0;
+                    pos.x = pos_0 + (i % image_tokens->nx);
+                    pos.y = pos_0 + (i / image_tokens->nx);
+                    pos.z = 0;
+                }
             } break;
         case MTMD_POS_TYPE_NORMAL:
             {
@@ -1957,7 +2129,13 @@ const char * mtmd_image_tokens_get_id(const mtmd_image_tokens * image_tokens) {
 llama_pos mtmd_image_tokens_get_n_pos(const mtmd_image_tokens * image_tokens) {
     switch (image_tokens->pos) {
         case MTMD_POS_TYPE_MROPE:
-            return std::max(image_tokens->nx, image_tokens->ny);
+            {
+                uint32_t base = std::max(image_tokens->nx, image_tokens->ny);
+                if (image_tokens->n_frames > 1) {
+                    base = std::max(base, image_tokens->n_frames);
+                }
+                return base;
+            }
         case MTMD_POS_TYPE_NORMAL:
             return image_tokens->n_tokens();
         case MTMD_POS_TYPE_HUNYUANVL:

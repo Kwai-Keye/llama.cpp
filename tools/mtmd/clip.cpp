@@ -295,10 +295,14 @@ ggml_tensor * clip_graph::resize_position_embeddings(uint32_t interpolation_mode
         return pos_embd;
     }
 
-    pos_embd = ggml_reshape_3d(ctx0, pos_embd, n_embd, n_per_side, n_per_side);  // -> (n_embd, n_per_side, n_per_side)
-    pos_embd = ggml_permute(ctx0, pos_embd, 2, 0, 1, 3);                         // -> (n_per_side, n_per_side, n_embd)
-    pos_embd = ggml_interpolate(ctx0, pos_embd, width, height, n_embd, 1, mode); // -> (width, height, n_embd)
-    pos_embd = ggml_permute(ctx0, pos_embd, 1, 2, 0, 3);                         // -> (n_embd, width, height)
+    pos_embd = ggml_reshape_3d(ctx0, pos_embd, n_embd, n_per_side, n_per_side);  // ne=[n_embd, ne1=W, ne2=H] — col-major pos_flat=W_idx+H_idx*W=x+y*W=y*W+x matches PyTorch row-major
+    pos_embd = ggml_permute(ctx0, pos_embd, 2, 0, 1, 3);                         // ne=[W, H, n_embd] — ne[0]=W(x), ne[1]=H(y) matches ggml_interpolate convention
+    pos_embd = ggml_cont_4d(ctx0, pos_embd, n_per_side, n_per_side, n_embd, 1); // contiguous [W, H, n_embd]
+    cb(pos_embd, "pos_embd_after_cont", -1);
+    pos_embd = ggml_interpolate(ctx0, pos_embd, width, height, n_embd, 1, mode);  // ne0=width(x), ne1=height(y)
+    cb(pos_embd, "pos_embd_after_interp", -1);
+    pos_embd = ggml_permute(ctx0, pos_embd, 1, 2, 0, 3);                         // ne=[n_embd, W_out, H_out] — W before H so cont_2d flat index = x+y*W = y*W+x matches PyTorch
+    cb(pos_embd, "pos_embd_after_permute2", -1);
     pos_embd = ggml_cont_2d(ctx0, pos_embd, n_embd, width * height);             // -> (n_embd, width * height)
 
     return pos_embd;
@@ -996,6 +1000,10 @@ static std::unique_ptr<clip_graph> clip_get_graph_builder(clip_ctx * ctx, const 
             {
                 builder = std::make_unique<clip_graph_gemma4ua>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_KEYEVL2:
+            {
+                builder = std::make_unique<clip_graph_keyevl2>(ctx, img);
+            } break;
         case PROJECTOR_TYPE_GRANITE_SPEECH:
             {
                 builder = std::make_unique<clip_graph_granite_speech>(ctx, img);
@@ -1526,6 +1534,19 @@ struct clip_model_loader {
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
                         hparams.set_limit_image_tokens(8, 4096);
                         hparams.set_warmup_n_tokens(46*46); // avoid OOM on warmup
+                    } break;
+                case PROJECTOR_TYPE_KEYEVL2:
+                    {
+                        hparams.rope_theta = 10000.0f;
+                        hparams.n_merge = 2;
+                        hparams.image_resize_algo = RESIZE_ALGO_BILINEAR;
+                        hparams.image_resize_pad  = PAD_NONE;
+                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
+                        int has_packing_pe = 0;
+                        get_u32("clip.vision.has_packing_position_embedding", has_packing_pe, false);
+                        hparams.has_packing_position_embedding = (has_packing_pe != 0);
+                        hparams.set_limit_image_tokens(8, 4096);
+                        hparams.set_warmup_n_tokens(27*27);
                     } break;
                 case PROJECTOR_TYPE_LLAMA4:
                     {
@@ -2150,6 +2171,18 @@ struct clip_model_loader {
                     model.mm_post_norm_b = get_tensor(string_format(TN_MM_POST_NORM, "bias"), false);
                     model.mm_patch_merger_w = get_tensor(string_format(TN_MM_PATCH_MERGER, "weight"));
                     model.mm_patch_merger_b = get_tensor(string_format(TN_MM_PATCH_MERGER, "bias"));
+                } break;
+            case PROJECTOR_TYPE_KEYEVL2:
+                {
+                    model.mm_input_norm_w = get_tensor(TN_MM_INP_NORM);
+                    model.mm_input_norm_b = get_tensor(string_format(TN_MM_INP_NORM_B), false);
+                    model.mm_0_w = get_tensor(string_format(TN_LLAVA_PROJ, 0, "weight"));
+                    model.mm_0_b = get_tensor(string_format(TN_LLAVA_PROJ, 0, "bias"));
+                    model.mm_2_w = get_tensor(string_format(TN_LLAVA_PROJ, 2, "weight"));
+                    model.mm_2_b = get_tensor(string_format(TN_LLAVA_PROJ, 2, "bias"));
+                    if (model.hparams.has_packing_position_embedding) {
+                        model.packing_position_embd = get_tensor(TN_PACKING_POS_EMBD);
+                    }
                 } break;
             case PROJECTOR_TYPE_GEMMA3:
                 {
@@ -3209,6 +3242,7 @@ int clip_n_output_tokens_x(const clip_ctx * ctx, const clip_image_f32 * img) {
         case PROJECTOR_TYPE_EXAONE4_5:
         case PROJECTOR_TYPE_MIMOVL:
         case PROJECTOR_TYPE_GLM4V:
+        case PROJECTOR_TYPE_KEYEVL2:
         case PROJECTOR_TYPE_PADDLEOCR:
         case PROJECTOR_TYPE_HUNYUANVL:
         case PROJECTOR_TYPE_YOUTUVL:
@@ -3231,6 +3265,7 @@ int clip_n_output_tokens_y(const clip_ctx * ctx, const clip_image_f32 * img) {
         case PROJECTOR_TYPE_EXAONE4_5:
         case PROJECTOR_TYPE_MIMOVL:
         case PROJECTOR_TYPE_GLM4V:
+        case PROJECTOR_TYPE_KEYEVL2:
         case PROJECTOR_TYPE_PADDLEOCR:
         case PROJECTOR_TYPE_HUNYUANVL:
         case PROJECTOR_TYPE_YOUTUVL:
@@ -3311,6 +3346,7 @@ int clip_n_output_tokens(const clip_ctx * ctx, const clip_image_f32 * img) {
         case PROJECTOR_TYPE_EXAONE4_5:
         case PROJECTOR_TYPE_MIMOVL:
         case PROJECTOR_TYPE_GLM4V:
+        case PROJECTOR_TYPE_KEYEVL2:
         case PROJECTOR_TYPE_YOUTUVL:
             {
                 // dynamic size (2 conv, so double patch size)
@@ -3768,6 +3804,25 @@ bool clip_image_batch_encode(clip_ctx * ctx, int n_threads, const clip_image_f32
                                 ptr++;
                             }
                         }
+                    }
+                }
+
+                set_input_i32("positions", positions);
+            } break;
+        case PROJECTOR_TYPE_KEYEVL2:
+            {
+                const int pw = image_size_width  / patch_size;
+                const int ph = image_size_height / patch_size;
+                const int vit_n_patches = pw * ph;
+                std::vector<int> positions(vit_n_patches * 4);
+                int ptr = 0;
+                for (int y = 0; y < ph; y++) {
+                    for (int x = 0; x < pw; x++) {
+                        positions[                ptr] = y;
+                        positions[  vit_n_patches + ptr] = x;
+                        positions[2*vit_n_patches + ptr] = y;
+                        positions[3*vit_n_patches + ptr] = x;
+                        ptr++;
                     }
                 }
 
@@ -4445,6 +4500,28 @@ bool clip_image_batch_encode(clip_ctx * ctx, int n_threads, const clip_image_f32
         LOG_WRN("%s: output buffer is empty, skipping copy\n", __func__);
     }
 
+    // Debug: dump intermediate tensors if MTMD_DEBUG_EMBEDDINGS is set
+    if (ctx->debug_output_embeddings) {
+        const char * debug_names[] = {
+            "patch_bias", "pos_embd_after_cont", "pos_embd_after_interp", "pos_embd_after_permute2",
+            "learned_pos_embd", "pos_embed", "vit_out", "spatial_merge_out",
+            "mm_input_norm", "projector_out", "inp_raw"
+        };
+        for (const char * name : debug_names) {
+            ggml_tensor * t = ggml_graph_get_tensor(gf, name);
+            if (t == nullptr || t->data == nullptr) continue;
+            std::vector<float> data(ggml_nelements(t));
+            ggml_backend_tensor_get(t, data.data(), 0, ggml_nbytes(t));
+            float sum = 0, sum_sq = 0, mn = data[0], mx = data[0];
+            for (auto & v : data) { sum += v; sum_sq += v*v; mn = std::min(mn, v); mx = std::max(mx, v); }
+            float mean = sum / data.size();
+            float std_ = sqrtf(sum_sq / data.size() - mean * mean);
+            LOG_DBG("[DBG] %s: ne=[%lld,%lld,%lld,%lld] mean=%.6f std=%.6f min=%.6f max=%.6f\n",
+                    name, (long long)t->ne[0], (long long)t->ne[1], (long long)t->ne[2], (long long)t->ne[3],
+                    mean, std_, mn, mx);
+        }
+    }
+
     // Debug: dump final embeddings if MTMD_DEBUG_EMBEDDINGS is set
     if (ctx->debug_output_embeddings) {
         const int64_t n_embd = embeddings->ne[0];
@@ -4455,23 +4532,12 @@ bool clip_image_batch_encode(clip_ctx * ctx, int n_threads, const clip_image_f32
         LOG_INF("\n=== MTMD_DEBUG_EMBEDDINGS ===\n");
         LOG_INF("Shape: [%lld, %lld]\n", (long long)n_embd, (long long)n_tokens);
 
-        // Print first few values of first token
-        LOG_INF("Token 0 (first 16 values): ");
+        std::string first16 = "Token 0 (first 16 values): ";
         for (int i = 0; i < std::min((int64_t)16, n_embd); i++) {
-            LOG_INF("%.6f ", emb_data[i]);
+            first16 += string_format("%.6f ", emb_data[i]);
         }
-        LOG_INF("\n");
+        LOG_INF("%s\n", first16.c_str());
 
-        // Print last few values of first token
-        if (n_embd > 16) {
-            LOG_INF("Token 0 (last 16 values):  ");
-            for (int64_t i = n_embd - 16; i < n_embd; i++) {
-                LOG_INF("%.6f ", emb_data[i]);
-            }
-            LOG_INF("\n");
-        }
-
-        // Compute and print statistics
         float sum = 0.0f, sum_sq = 0.0f, min_val = emb_data[0], max_val = emb_data[0];
         for (size_t i = 0; i < emb_data.size(); i++) {
             sum += emb_data[i];
@@ -4569,6 +4635,8 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
             return ctx->model.qf_proj_blocks.size() * ctx->model.hparams.projection_dim;
         case PROJECTOR_TYPE_GLM4V:
             return ctx->model.mm_ffn_down_w->ne[1];
+        case PROJECTOR_TYPE_KEYEVL2:
+            return ctx->model.mm_2_w->ne[1];
         default:
             GGML_ABORT("Unknown projector type");
     }
@@ -4614,6 +4682,14 @@ projector_type clip_get_projector_type(const struct clip_ctx * ctx) {
 
 const clip_hparams * clip_get_hparams(const struct clip_ctx * ctx) {
     return &ctx->model.hparams;
+}
+
+void clip_set_image_max_pixels(struct clip_ctx * ctx, int32_t max_pixels) {
+    GGML_ASSERT(ctx != nullptr);
+    GGML_ASSERT(max_pixels > 0);
+    auto & hparams = ctx->model.hparams;
+    GGML_ASSERT(max_pixels >= hparams.image_min_pixels);
+    hparams.image_max_pixels = max_pixels;
 }
 
 std::map<ggml_backend_dev_t, size_t> clip_get_mem_usage(const struct clip_ctx * ctx) {

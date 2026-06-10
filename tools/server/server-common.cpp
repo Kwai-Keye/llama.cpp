@@ -679,15 +679,33 @@ size_t validate_utf8(const std::string& text) {
     return len;
 }
 
-server_tokens process_mtmd_prompt(mtmd_context * mctx, const std::string & prompt, const std::vector<raw_buffer> & files, bool is_placeholder) {
+server_tokens process_mtmd_prompt(mtmd_context * mctx, const std::string & prompt, const std::vector<raw_buffer> & files,
+                                   const std::vector<mtmd_preprocess_params> & preproc_params, bool is_placeholder,
+                                   const std::vector<video_request_params> & video_params) {
     // these will be freed upon going out of scope
     mtmd::bitmaps bitmaps;
     std::vector<mtmd_helper::video_ptr> videos;
-    for (auto & file : files) {
-        auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder);
+    for (size_t i = 0; i < files.size(); i++) {
+        auto & file = files[i];
+
+        // build video init params from request params + model defaults
+        mtmd_helper_video_init_params vip = mtmd_helper_video_init_params_default();
+        if (i < video_params.size()) {
+            video_params[i].apply_to(vip);
+        }
+
+        auto out = mtmd_helper_bitmap_init_from_buf_ex(mctx, file.data(), file.size(), is_placeholder, vip);
         if (!out.bitmap) {
             throw std::runtime_error("Failed to load image or audio file");
         }
+        size_t idx = bitmaps.entries.size();
+        mtmd_preprocess_params pp = (idx < preproc_params.size()) ? preproc_params[idx] : mtmd_preprocess_params_default();
+        if (out.video_ctx && mtmd_helper_support_video_timestamp_text(mctx)) {
+            auto vinfo = mtmd_helper_video_get_info(out.video_ctx);
+            SRV_INF("KeyeVL2 video: n_frames=%d max_pixels=%d (tokens/frame=%d)\n",
+                    vinfo.n_frames, vinfo.max_pixels_per_frame, vinfo.max_pixels_per_frame / (KEYEVL2_IMAGE_FACTOR * KEYEVL2_IMAGE_FACTOR));
+        }
+        mtmd_bitmap_set_preprocess_params(out.bitmap, &pp);
         bitmaps.entries.emplace_back(out.bitmap);
         if (out.video_ctx) {
             videos.emplace_back(out.video_ctx);
@@ -747,7 +765,7 @@ static server_tokens tokenize_input_subprompt(const llama_vocab * vocab, mtmd_co
             for (const auto & entry : json_prompt.at(JSON_MTMD_DATA_KEY)) {
                 files.push_back(base64_decode(entry));
             }
-            return process_mtmd_prompt(mctx, json_prompt.at(JSON_STRING_PROMPT_KEY), files);
+            return process_mtmd_prompt(mctx, json_prompt.at(JSON_STRING_PROMPT_KEY), files, {});
         } else {
             // Not multimodal, but contains a subobject.
             llama_tokens tmp = tokenize_mixed(vocab, json_prompt.at(JSON_STRING_PROMPT_KEY), add_special, parse_special);
@@ -820,24 +838,36 @@ json oaicompat_completion_params_parse(const json & body) {
 // media_path always end with '/', see arg.cpp
 static void handle_media(
         std::vector<raw_buffer> & out_files,
+        std::vector<mtmd_preprocess_params> & out_preproc_params,
         json & media_obj,
         const std::string & media_path) {
     std::string url = json_value(media_obj, "url", std::string());
+    mtmd_preprocess_params preproc = mtmd_preprocess_params_default();
+    if (media_obj.contains("min_pixels") && media_obj["min_pixels"].is_number_integer()) {
+        preproc.min_pixels = media_obj["min_pixels"].get<int>();
+    }
+    if (media_obj.contains("max_pixels") && media_obj["max_pixels"].is_number_integer()) {
+        preproc.max_pixels = media_obj["max_pixels"].get<int>();
+    }
+    if (media_obj.contains("factor") && media_obj["factor"].is_number_integer()) {
+        preproc.factor = media_obj["factor"].get<int>();
+    }
     if (string_starts_with(url, "http")) {
         // download remote image
         // TODO @ngxson : maybe make these params configurable
         common_remote_params params;
-        params.max_size = 1024 * 1024 * 10; // 10MB
-        params.timeout  = 10; // seconds
-        SRV_INF("downloading image from '%s'\n", url.c_str());
+        params.max_size = 1024 * 1024 * 500; // 500MB (video can be large)
+        params.timeout  = 60; // seconds
+        SRV_INF("downloading media from '%s'\n", url.c_str());
         auto res = common_remote_get_content(url, params);
         if (200 <= res.first && res.first < 300) {
             SRV_INF("downloaded %zu bytes\n", res.second.size());
             raw_buffer data;
             data.insert(data.end(), res.second.begin(), res.second.end());
             out_files.push_back(data);
+            out_preproc_params.push_back(preproc);
         } else {
-            throw std::runtime_error("Failed to download image");
+            throw std::runtime_error("Failed to download media");
         }
 
     } else if (string_starts_with(url, "file://")) {
@@ -850,28 +880,58 @@ static void handle_media(
         if (!fs_validate_filename(file_path, true)) {
             throw std::invalid_argument("file path is not allowed: " + file_path);
         }
-        SRV_INF("loading image from local file '%s'\n", (media_path + file_path).c_str());
+        SRV_INF("loading media from local file '%s'\n", (media_path + file_path).c_str());
         std::ifstream file(media_path + file_path, std::ios::binary);
         if (!file) {
             throw std::invalid_argument("file does not exist or cannot be opened: " + file_path);
         }
         data.assign((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
         out_files.push_back(data);
+        out_preproc_params.push_back(preproc);
 
-    } else {
-        // try to decode base64 image
+    } else if (string_starts_with(url, "data:image/") || string_starts_with(url, "data:video/") || string_starts_with(url, "data:audio/")) {
+        // base64 data URL
         std::vector<std::string> parts = string_split<std::string>(url, /*separator*/ ',');
         if (parts.size() != 2) {
             throw std::runtime_error("Invalid url value");
-        } else if (!string_starts_with(parts[0], "data:image/")) {
-            throw std::runtime_error("Invalid url format: " + parts[0]);
         } else if (!string_ends_with(parts[0], "base64")) {
             throw std::runtime_error("url must be base64 encoded");
         } else {
             auto base64_data = parts[1];
             auto decoded_data = base64_decode(base64_data);
             out_files.push_back(decoded_data);
+            out_preproc_params.push_back(preproc);
         }
+
+    } else if (url.find('/') != std::string::npos && !url.empty() && url[0] != ',') {
+        // treat as local file path
+        if (media_path.empty()) {
+            raw_buffer data;
+            std::ifstream file(url, std::ios::binary);
+            if (!file) {
+                throw std::invalid_argument("file does not exist or cannot be opened: " + url);
+            }
+            data.assign((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+            out_files.push_back(data);
+            out_preproc_params.push_back(preproc);
+        } else {
+            // with media_path, validate the filename
+            if (!fs_validate_filename(url, true)) {
+                throw std::invalid_argument("file path is not allowed: " + url);
+            }
+            SRV_INF("loading image from local file '%s'\n", (media_path + url).c_str());
+            std::ifstream file(media_path + url, std::ios::binary);
+            if (!file) {
+                throw std::invalid_argument("file does not exist or cannot be opened: " + url);
+            }
+            raw_buffer data;
+            data.assign((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+            out_files.push_back(data);
+            out_preproc_params.push_back(preproc);
+        }
+
+    } else {
+        throw std::runtime_error("Invalid url value");
     }
 }
 
@@ -879,7 +939,9 @@ static void handle_media(
 json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
-    std::vector<raw_buffer> & out_files)
+    std::vector<raw_buffer> & out_files,
+    std::vector<mtmd_preprocess_params> & out_preproc_params,
+    std::vector<video_request_params> & out_video_params)
 {
     json llama_params;
 
@@ -964,7 +1026,17 @@ json oaicompat_chat_params_parse(
                 }
 
                 json image_url = json_value(p, "image_url", json::object());
-                handle_media(out_files, image_url, opt.media_path);
+                // merge preprocessing params from content element level into image_url
+                if (p.contains("min_pixels") && p["min_pixels"].is_number_integer() && !image_url.contains("min_pixels")) {
+                    image_url["min_pixels"] = p["min_pixels"];
+                }
+                if (p.contains("max_pixels") && p["max_pixels"].is_number_integer() && !image_url.contains("max_pixels")) {
+                    image_url["max_pixels"] = p["max_pixels"];
+                }
+                if (p.contains("factor") && p["factor"].is_number_integer() && !image_url.contains("factor")) {
+                    image_url["factor"] = p["factor"];
+                }
+                handle_media(out_files, out_preproc_params, image_url, opt.media_path);
 
                 p["type"] = "media_marker";
                 p["text"] = get_media_marker();
@@ -997,13 +1069,92 @@ json oaicompat_chat_params_parse(
                 }
 
                 json input_video  = json_value(p, "input_video", json::object());
-                std::string data  = json_value(input_video, "data", std::string());
-                auto decoded_data = base64_decode(data); // expected to be base64 encoded
-                out_files.push_back(decoded_data);
+                if (input_video.contains("url")) {
+                    handle_media(out_files, out_preproc_params, input_video, opt.media_path);
+                } else {
+                    std::string data  = json_value(input_video, "data", std::string());
+                    auto decoded_data = base64_decode(data);
+                    out_files.push_back(decoded_data);
+                    out_preproc_params.push_back(mtmd_preprocess_params_default());
+                }
+
+                video_request_params vrp;
+                if (input_video.contains("fps") && input_video["fps"].is_number()) {
+                    vrp.fps_target = input_video["fps"].get<float>();
+                }
+                if (input_video.contains("n_frames") && input_video["n_frames"].is_number_integer()) {
+                    vrp.n_frames = input_video["n_frames"].get<int32_t>();
+                }
+                if (input_video.contains("min_frames") && input_video["min_frames"].is_number_integer()) {
+                    vrp.min_frames = input_video["min_frames"].get<int32_t>();
+                }
+                if (input_video.contains("max_frames") && input_video["max_frames"].is_number_integer()) {
+                    vrp.max_frames = input_video["max_frames"].get<int32_t>();
+                }
+                if (input_video.contains("min_pixels") && input_video["min_pixels"].is_number_integer()) {
+                    vrp.min_pixels = input_video["min_pixels"].get<int>();
+                }
+                if (input_video.contains("max_pixels") && input_video["max_pixels"].is_number_integer()) {
+                    vrp.max_pixels = input_video["max_pixels"].get<int>();
+                }
+                if (input_video.contains("video_total_pixels") && input_video["video_total_pixels"].is_number_integer()) {
+                    vrp.video_total_pixels = input_video["video_total_pixels"].get<int64_t>();
+                }
+                out_video_params.push_back(vrp);
 
                 p["type"] = "media_marker";
                 p["text"] = get_media_marker();
                 p.erase("input_video");
+
+            } else if (type == "video_url") {
+                if (!opt.allow_video) {
+                    throw std::runtime_error("video input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
+                }
+
+                json video_url_obj = json_value(p, "video_url", json::object());
+                if (video_url_obj.contains("url")) {
+                    handle_media(out_files, out_preproc_params, video_url_obj, opt.media_path);
+                } else {
+                    std::string data  = json_value(video_url_obj, "data", std::string());
+                    auto decoded_data = base64_decode(data);
+                    out_files.push_back(decoded_data);
+                    out_preproc_params.push_back(mtmd_preprocess_params_default());
+                }
+
+                video_request_params vrp;
+                auto read_param = [&](const std::string & key, auto & out, bool is_float = false) {
+                    if (p.contains(key)) {
+                        if constexpr (std::is_same_v<std::decay_t<decltype(out)>, float>) {
+                            if (p[key].is_number()) { out = p[key].get<float>(); return; }
+                        } else if constexpr (std::is_same_v<std::decay_t<decltype(out)>, int64_t>) {
+                            if (p[key].is_number_integer()) { out = p[key].get<int64_t>(); return; }
+                        } else {
+                            if (p[key].is_number_integer()) { out = p[key].get<int32_t>(); return; }
+                        }
+                    }
+                    if (video_url_obj.contains(key)) {
+                        if constexpr (std::is_same_v<std::decay_t<decltype(out)>, float>) {
+                            if (video_url_obj[key].is_number()) { out = video_url_obj[key].get<float>(); }
+                        } else if constexpr (std::is_same_v<std::decay_t<decltype(out)>, int64_t>) {
+                            if (video_url_obj[key].is_number_integer()) { out = video_url_obj[key].get<int64_t>(); }
+                        } else {
+                            if (video_url_obj[key].is_number_integer()) { out = video_url_obj[key].get<int32_t>(); }
+                        }
+                    }
+                };
+                read_param("fps",             vrp.fps_target);
+                read_param("nframes",         vrp.n_frames);
+                read_param("n_frames",        vrp.n_frames);
+                read_param("min_frames",      vrp.min_frames);
+                read_param("max_frames",      vrp.max_frames);
+                read_param("min_pixels",      vrp.min_pixels);
+                read_param("max_pixels",      vrp.max_pixels);
+                read_param("video_total_pixels", vrp.video_total_pixels);
+                out_video_params.push_back(vrp);
+
+                p["type"] = "media_marker";
+                p["text"] = get_media_marker();
+                p.erase("video_url");
 
             } else if (type != "text") {
                 throw std::invalid_argument("unsupported content[].type");

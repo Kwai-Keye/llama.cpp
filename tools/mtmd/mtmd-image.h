@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "clip-model.h"
+#include "mtmd.h"
 
 #include <vector>
 #include <string>
@@ -34,6 +35,9 @@ struct mtmd_image_preprocessor {
 
     virtual ~mtmd_image_preprocessor() = default;
     virtual mtmd_image_preproc_out preprocess(const clip_image_u8 & img) = 0;
+
+    void img_u8_to_f32(const clip_image_u8 & src, clip_image_f32 & dst, const float mean[3], const float std[3]);
+    void img_u8_to_f32(const clip_image_u8 & src, clip_image_f32 & dst);
 };
 
 /**

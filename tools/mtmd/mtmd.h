@@ -146,6 +146,11 @@ MTMD_API int mtmd_get_audio_sample_rate(const mtmd_context * ctx);
 // get the current marker string
 MTMD_API const char * mtmd_get_marker(const mtmd_context * ctx);
 
+// whether the current model uses built-in per-frame timestamp text in add_media()
+// (e.g. KeyeVL2 inserts <|frame|><HH:MM:SS> tokens internally)
+// if true, the video helper should NOT emit its own "Video:" prefix or [XmY.Zs] timestamps
+MTMD_API bool mtmd_helper_support_video_timestamp_text(const mtmd_context * ctx);
+
 // mtmd_bitmap
 //
 // if bitmap is image:
@@ -173,6 +178,22 @@ MTMD_API void                  mtmd_bitmap_free       (mtmd_bitmap * bitmap);
 // these getters/setters are dedicated functions, so you can for example calculate the hash of the image based on mtmd_bitmap_get_data()
 MTMD_API const char * mtmd_bitmap_get_id(const mtmd_bitmap * bitmap);
 MTMD_API void         mtmd_bitmap_set_id(mtmd_bitmap * bitmap, const char * id);
+
+// per-image preprocessing parameters
+// when set on a bitmap, these override the model defaults during preprocessing
+// all values of -1 mean "use model default"
+struct mtmd_preprocess_params {
+    int min_pixels; // -1 = use model default
+    int max_pixels; // -1 = use model default
+    int factor;     // -1 = use model default (patch_size * n_merge)
+};
+
+MTMD_API struct mtmd_preprocess_params mtmd_preprocess_params_default(void);
+MTMD_API struct mtmd_preprocess_params mtmd_bitmap_get_preprocess_params(const mtmd_bitmap * bitmap);
+MTMD_API void mtmd_bitmap_set_preprocess_params(mtmd_bitmap * bitmap, const struct mtmd_preprocess_params * params);
+
+MTMD_API float mtmd_bitmap_get_timestamp(const mtmd_bitmap * bitmap);
+MTMD_API void  mtmd_bitmap_set_timestamp(mtmd_bitmap * bitmap, float timestamp);
 
 // mtmd_bitmap lazy
 //
@@ -391,6 +412,10 @@ struct bitmap {
     size_t n_bytes() const { return mtmd_bitmap_get_n_bytes(ptr.get()); }
     std::string id() const { return mtmd_bitmap_get_id(ptr.get()); }
     void set_id(const char * id) const { mtmd_bitmap_set_id(ptr.get(), id); }
+    mtmd_preprocess_params get_preprocess_params() const { return mtmd_bitmap_get_preprocess_params(ptr.get()); }
+    void set_preprocess_params(const mtmd_preprocess_params & params) { mtmd_bitmap_set_preprocess_params(ptr.get(), &params); }
+    float get_timestamp() const { return mtmd_bitmap_get_timestamp(ptr.get()); }
+    void set_timestamp(float ts) const { mtmd_bitmap_set_timestamp(ptr.get(), ts); }
 };
 
 struct bitmaps {

@@ -181,7 +181,7 @@ struct img_tool {
             w_bar = ceil_by_factor(width * beta);
         }
 
-        return {w_bar, h_bar};
+        return {std::max(align_size, w_bar), std::max(align_size, h_bar)};
     }
 
     // draw src image into dst image at offset (offset_x, offset_y)
@@ -890,16 +890,18 @@ mtmd_image_preproc_out mtmd_image_preprocessor_fixed_size::preprocess(const clip
 //
 
 mtmd_image_preproc_out mtmd_image_preprocessor_dyn_size::preprocess(const clip_image_u8 & img) {
-    GGML_ASSERT(hparams.image_min_pixels > 0 && hparams.image_max_pixels > 0);
+    int min_pixels = hparams.image_min_pixels;
+    int max_pixels = hparams.image_max_pixels;
+    const int cur_merge = hparams.n_merge == 0 ? 1 : hparams.n_merge;
+    int align_size = hparams.patch_size * cur_merge;
+    GGML_ASSERT(min_pixels > 0 && max_pixels > 0);
     clip_image_u8 resized_image;
     const clip_image_size original_size = img.get_size();
-    // the original pixtral model doesn't have n_merge
-    const int cur_merge = hparams.n_merge == 0 ? 1 : hparams.n_merge;
     const clip_image_size target_size = img_tool::calc_size_preserved_ratio(
         original_size,
-        hparams.patch_size * cur_merge,
-        hparams.image_min_pixels,
-        hparams.image_max_pixels);
+        align_size,
+        min_pixels,
+        max_pixels);
     img_tool::resize(img, resized_image, target_size,
                         hparams.image_resize_algo,
                         hparams.image_resize_pad,
