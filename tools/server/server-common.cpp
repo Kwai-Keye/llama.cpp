@@ -701,7 +701,8 @@ size_t validate_utf8(const std::string& text) {
     return len;
 }
 
-server_tokens process_mtmd_prompt(mtmd_context * mctx, const std::string & prompt, const std::vector<raw_buffer> & files, bool is_placeholder) {
+server_tokens process_mtmd_prompt(mtmd_context * mctx, const std::string & prompt, const std::vector<raw_buffer> & files,
+                                   const std::vector<mtmd_preprocess_params> & preproc_params, bool is_placeholder) {
     // these will be freed upon going out of scope
     mtmd::bitmaps bitmaps;
     std::vector<mtmd_helper::video_ptr> videos;
@@ -709,6 +710,10 @@ server_tokens process_mtmd_prompt(mtmd_context * mctx, const std::string & promp
         auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder);
         if (!out.bitmap) {
             throw std::runtime_error("Failed to load image or audio file");
+        }
+        size_t idx = bitmaps.entries.size();
+        if (idx < preproc_params.size()) {
+            mtmd_bitmap_set_preprocess_params(out.bitmap, &preproc_params[idx]);
         }
         bitmaps.entries.emplace_back(out.bitmap);
         if (out.video_ctx) {
@@ -769,7 +774,7 @@ static server_tokens tokenize_input_subprompt(const llama_vocab * vocab, mtmd_co
             for (const auto & entry : json_prompt.at(JSON_MTMD_DATA_KEY)) {
                 files.push_back(base64_decode(entry));
             }
-            return process_mtmd_prompt(mctx, json_prompt.at(JSON_STRING_PROMPT_KEY), files);
+            return process_mtmd_prompt(mctx, json_prompt.at(JSON_STRING_PROMPT_KEY), files, {});
         } else {
             // Not multimodal, but contains a subobject.
             llama_tokens tmp = tokenize_mixed(vocab, json_prompt.at(JSON_STRING_PROMPT_KEY), add_special, parse_special);
@@ -842,9 +847,20 @@ json oaicompat_completion_params_parse(const json & body) {
 // media_path always end with '/', see arg.cpp
 static void handle_media(
         std::vector<raw_buffer> & out_files,
+        std::vector<mtmd_preprocess_params> & out_preproc_params,
         json & media_obj,
         const std::string & media_path) {
     std::string url = json_value(media_obj, "url", std::string());
+    mtmd_preprocess_params preproc = mtmd_preprocess_params_default();
+    if (media_obj.contains("min_pixels") && media_obj["min_pixels"].is_number_integer()) {
+        preproc.min_pixels = media_obj["min_pixels"].get<int>();
+    }
+    if (media_obj.contains("max_pixels") && media_obj["max_pixels"].is_number_integer()) {
+        preproc.max_pixels = media_obj["max_pixels"].get<int>();
+    }
+    if (media_obj.contains("factor") && media_obj["factor"].is_number_integer()) {
+        preproc.factor = media_obj["factor"].get<int>();
+    }
     if (string_starts_with(url, "http")) {
         // download remote image
         // TODO @ngxson : maybe make these params configurable
@@ -858,6 +874,7 @@ static void handle_media(
             raw_buffer data;
             data.insert(data.end(), res.second.begin(), res.second.end());
             out_files.push_back(data);
+            out_preproc_params.push_back(preproc);
         } else {
             throw std::runtime_error("Failed to download image");
         }
@@ -879,6 +896,34 @@ static void handle_media(
         }
         data.assign((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
         out_files.push_back(data);
+        out_preproc_params.push_back(preproc);
+
+    } else if (url.find('/') != std::string::npos && !url.empty() && url[0] != ',') {
+        // treat as local file path
+        if (media_path.empty()) {
+            raw_buffer data;
+            std::ifstream file(url, std::ios::binary);
+            if (!file) {
+                throw std::invalid_argument("file does not exist or cannot be opened: " + url);
+            }
+            data.assign((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+            out_files.push_back(data);
+            out_preproc_params.push_back(preproc);
+        } else {
+            // with media_path, validate the filename
+            if (!fs_validate_filename(url, true)) {
+                throw std::invalid_argument("file path is not allowed: " + url);
+            }
+            SRV_INF("loading image from local file '%s'\n", (media_path + url).c_str());
+            std::ifstream file(media_path + url, std::ios::binary);
+            if (!file) {
+                throw std::invalid_argument("file does not exist or cannot be opened: " + url);
+            }
+            raw_buffer data;
+            data.assign((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+            out_files.push_back(data);
+            out_preproc_params.push_back(preproc);
+        }
 
     } else {
         // try to decode base64 image
@@ -893,6 +938,7 @@ static void handle_media(
             auto base64_data = parts[1];
             auto decoded_data = base64_decode(base64_data);
             out_files.push_back(decoded_data);
+            out_preproc_params.push_back(preproc);
         }
     }
 }
@@ -901,7 +947,8 @@ static void handle_media(
 json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
-    std::vector<raw_buffer> & out_files)
+    std::vector<raw_buffer> & out_files,
+    std::vector<mtmd_preprocess_params> & out_preproc_params)
 {
     json llama_params;
 
@@ -986,7 +1033,17 @@ json oaicompat_chat_params_parse(
                 }
 
                 json image_url = json_value(p, "image_url", json::object());
-                handle_media(out_files, image_url, opt.media_path);
+                // merge preprocessing params from content element level into image_url
+                if (p.contains("min_pixels") && p["min_pixels"].is_number_integer() && !image_url.contains("min_pixels")) {
+                    image_url["min_pixels"] = p["min_pixels"];
+                }
+                if (p.contains("max_pixels") && p["max_pixels"].is_number_integer() && !image_url.contains("max_pixels")) {
+                    image_url["max_pixels"] = p["max_pixels"];
+                }
+                if (p.contains("factor") && p["factor"].is_number_integer() && !image_url.contains("factor")) {
+                    image_url["factor"] = p["factor"];
+                }
+                handle_media(out_files, out_preproc_params, image_url, opt.media_path);
 
                 p["type"] = "media_marker";
                 p["text"] = get_media_marker();

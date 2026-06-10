@@ -39,6 +39,9 @@ struct mtmd_bitmap {
     mtmd_bitmap_lazy_callback lazy_callback = nullptr;
     void * lazy_user_data = nullptr;
 
+    // per-image preprocessing parameters override
+    mtmd_preprocess_params preproc_params = {};
+
     mtmd_bitmap(const unsigned char * data, uint32_t nx, uint32_t ny)
         : nx(nx), ny(ny), is_audio(false) {
         if (data) {
@@ -538,6 +541,12 @@ struct mtmd_context {
                     img_end = "<|end_of_image|>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
                 } break;
+            case PROJECTOR_TYPE_KEYEVL2:
+                {
+                    img_beg = "<|vision_start|>";
+                    img_end = "<|vision_end|>";
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
+                } break;
             case PROJECTOR_TYPE_PADDLEOCR:
                 {
                     // <|IMAGE_START|> ... (image embeddings) ... <|IMAGE_END|>
@@ -1000,7 +1009,11 @@ struct mtmd_tokenizer {
 
                 // preprocess image
                 clip_image_f32_batch tmp_batch;
-                bool ok = ctx->image_preproc->preprocess(*img_u8, tmp_batch);
+                const mtmd_preprocess_params * override_params = nullptr;
+                if (bmp->preproc_params.min_pixels > 0 || bmp->preproc_params.max_pixels > 0 || bmp->preproc_params.factor > 0) {
+                    override_params = &bmp->preproc_params;
+                }
+                bool ok = ctx->image_preproc->preprocess(*img_u8, tmp_batch, override_params);
                 if (!ok) {
                     LOG_ERR("Unable to preprocess image\n");
                     return 2;
@@ -1525,6 +1538,22 @@ void mtmd_bitmap_set_id(mtmd_bitmap * bitmap, const char * id) {
     }
 }
 
+mtmd_preprocess_params mtmd_preprocess_params_default(void) {
+    return {-1, -1, -1};
+}
+
+mtmd_preprocess_params mtmd_bitmap_get_preprocess_params(const mtmd_bitmap * bitmap) {
+    return bitmap->preproc_params;
+}
+
+void mtmd_bitmap_set_preprocess_params(mtmd_bitmap * bitmap, const mtmd_preprocess_params * params) {
+    if (params) {
+        bitmap->preproc_params = *params;
+    } else {
+        bitmap->preproc_params = mtmd_preprocess_params_default();
+    }
+}
+
 mtmd_bitmap * mtmd_bitmap_init_lazy(mtmd_context * ctx,
                                     const char * id,
                                     void * user_data,
@@ -1855,7 +1884,7 @@ void mtmd_debug_preprocess_image(mtmd_context * ctx, const std::vector<uint8_t> 
     img_u8.cpy_buf(rgb_values);
     clip_image_f32_batch batch_f32;
     GGML_ASSERT(ctx->image_preproc != nullptr);
-    bool ok = ctx->image_preproc->preprocess(img_u8, batch_f32);
+    bool ok = ctx->image_preproc->preprocess(img_u8, batch_f32, nullptr);
     if (!ok) {
         LOG_ERR("%s: failed to preprocess image\n", __func__);
         return;

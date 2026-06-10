@@ -159,6 +159,19 @@ MTMD_API void                  mtmd_bitmap_free       (mtmd_bitmap * bitmap);
 MTMD_API const char * mtmd_bitmap_get_id(const mtmd_bitmap * bitmap);
 MTMD_API void         mtmd_bitmap_set_id(mtmd_bitmap * bitmap, const char * id);
 
+// per-image preprocessing parameters
+// when set on a bitmap, these override the model defaults during preprocessing
+// all values of -1 mean "use model default"
+struct mtmd_preprocess_params {
+    int min_pixels; // -1 = use model default
+    int max_pixels; // -1 = use model default
+    int factor;     // -1 = use model default (patch_size * n_merge)
+};
+
+MTMD_API struct mtmd_preprocess_params mtmd_preprocess_params_default(void);
+MTMD_API struct mtmd_preprocess_params mtmd_bitmap_get_preprocess_params(const mtmd_bitmap * bitmap);
+MTMD_API void mtmd_bitmap_set_preprocess_params(mtmd_bitmap * bitmap, const struct mtmd_preprocess_params * params);
+
 // mtmd_bitmap lazy
 //
 // this is a special bitmap that:
@@ -351,6 +364,8 @@ struct bitmap {
     size_t n_bytes() const { return mtmd_bitmap_get_n_bytes(ptr.get()); }
     std::string id() const { return mtmd_bitmap_get_id(ptr.get()); }
     void set_id(const char * id) const { mtmd_bitmap_set_id(ptr.get(), id); }
+    mtmd_preprocess_params get_preprocess_params() const { return mtmd_bitmap_get_preprocess_params(ptr.get()); }
+    void set_preprocess_params(const mtmd_preprocess_params & params) { mtmd_bitmap_set_preprocess_params(ptr.get(), &params); }
 };
 
 struct bitmaps {

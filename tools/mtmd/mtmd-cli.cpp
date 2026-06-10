@@ -9,6 +9,7 @@
 #include "chat.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "download.h"
 
 #include <vector>
 #include <limits.h>
@@ -44,9 +45,57 @@ static void show_additional_info(int /*argc*/, char ** argv) {
         "  -m and --mmproj are required\n"
         "  -hf user/repo can replace both -m and --mmproj in most cases\n"
         "  --image, --audio and -p are optional, if NOT provided, the CLI will run in chat mode\n"
-        "  to disable using GPU for mmproj model, add --no-mmproj-offload\n",
+        "  to disable using GPU for mmproj model, add --no-mmproj-offload\n\n"
+        "  --image can be a file path, URL, or path with preprocessing params:\n"
+        "    --image /path/to/img.png\n"
+        "    --image https://example.com/img.png\n"
+        "    --image /path/to/img.png:min_pixels=3136:max_pixels=16056320:factor=28\n",
         argv[0]
     );
+}
+
+struct parsed_media_input {
+    std::string path;
+    mtmd_preprocess_params params;
+};
+
+static parsed_media_input parse_media_input(const std::string & input) {
+    parsed_media_input result;
+    result.params = mtmd_preprocess_params_default();
+    size_t colon_pos = std::string::npos;
+    if (string_starts_with(input, "http://")) {
+        colon_pos = input.find('/', 7);
+        if (colon_pos != std::string::npos) {
+            colon_pos = input.find(':', colon_pos);
+        }
+    } else if (string_starts_with(input, "https://")) {
+        colon_pos = input.find('/', 8);
+        if (colon_pos != std::string::npos) {
+            colon_pos = input.find(':', colon_pos);
+        }
+    } else {
+        colon_pos = input.find(':');
+    }
+    if (colon_pos == std::string::npos) {
+        result.path = input;
+        return result;
+    }
+    result.path = input.substr(0, colon_pos);
+    std::string rest = input.substr(colon_pos + 1);
+    while (!rest.empty()) {
+        size_t next_colon = rest.find(':');
+        std::string pair = next_colon == std::string::npos ? rest : rest.substr(0, next_colon);
+        rest = next_colon == std::string::npos ? "" : rest.substr(next_colon + 1);
+        size_t eq = pair.find('=');
+        if (eq != std::string::npos) {
+            std::string key = pair.substr(0, eq);
+            int value = std::stoi(pair.substr(eq + 1));
+            if (key == "min_pixels") result.params.min_pixels = value;
+            else if (key == "max_pixels") result.params.max_pixels = value;
+            else if (key == "factor") result.params.factor = value;
+        }
+    }
+    return result;
 }
 
 #if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__)) || defined (_WIN32)
@@ -166,10 +215,30 @@ struct mtmd_cli_context {
         );
     }
 
-    bool load_media(const std::string & fname) {
-        auto res = mtmd_helper_bitmap_init_from_file(ctx_vision.get(), fname.c_str(), false);
+    bool load_media(const std::string & fname, const mtmd_preprocess_params * params = nullptr) {
+        mtmd_helper_bitmap_wrapper res;
+        if (string_starts_with(fname, "http://") || string_starts_with(fname, "https://")) {
+            common_remote_params dl_params;
+            dl_params.max_size = 1024 * 1024 * 10;
+            dl_params.timeout  = 10;
+            LOG_INF("downloading media from '%s'\n", fname.c_str());
+            auto download_res = common_remote_get_content(fname, dl_params);
+            if (200 <= download_res.first && download_res.first < 300) {
+                LOG_INF("downloaded %zu bytes\n", download_res.second.size());
+                res = mtmd_helper_bitmap_init_from_buf(ctx_vision.get(),
+                    (const unsigned char *)download_res.second.data(), download_res.second.size(), false);
+            } else {
+                LOG_ERR("failed to download from '%s', HTTP status: %ld\n", fname.c_str(), download_res.first);
+                return false;
+            }
+        } else {
+            res = mtmd_helper_bitmap_init_from_file(ctx_vision.get(), fname.c_str(), false);
+        }
         if (!res.bitmap) {
             return false;
+        }
+        if (params) {
+            mtmd_bitmap_set_preprocess_params(res.bitmap, params);
         }
         bitmaps.entries.emplace_back(res.bitmap);
         if (res.video_ctx) {
@@ -359,8 +428,9 @@ int main(int argc, char ** argv) {
         msg.role = "user";
         msg.content = params.prompt;
         for (const auto & image : params.image) {
-            if (!ctx.load_media(image)) {
-                return 1; // error is already printed by libmtmd
+            auto parsed = parse_media_input(image);
+            if (!ctx.load_media(parsed.path, &parsed.params)) {
+                return 1;
             }
         }
         if (eval_message(ctx, msg)) {
@@ -373,7 +443,8 @@ int main(int argc, char ** argv) {
     } else {
         LOG("\n Running in chat mode, available commands:");
         if (mtmd_support_vision(ctx.ctx_vision.get())) {
-            LOG("\n   /image <path>    load an image");
+            LOG("\n   /image <path_or_url>    load an image");
+            LOG("\n     optional params: /image <path>:min_pixels=X:max_pixels=Y:factor=Z");
         }
         if (mtmd_support_audio(ctx.ctx_vision.get())) {
             LOG("\n   /audio <path>    load an audio");
@@ -421,9 +492,10 @@ int main(int argc, char ** argv) {
                     LOG_ERR("ERR: Missing media filename\n");
                     continue;
                 }
-                std::string media_path = line.substr(7);
-                if (ctx.load_media(media_path)) {
-                    LOG("%s %s loaded\n", media_path.c_str(), is_image ? "image" : is_audio ? "audio" : "video");
+                std::string media_input = line.substr(7);
+                auto parsed = parse_media_input(media_input);
+                if (ctx.load_media(parsed.path, &parsed.params)) {
+                    LOG("%s %s loaded\n", parsed.path.c_str(), is_image ? "image" : is_audio ? "audio" : "video");
                     content += mtmd_default_marker();
                 }
                 // else, error is already printed by libmtmd

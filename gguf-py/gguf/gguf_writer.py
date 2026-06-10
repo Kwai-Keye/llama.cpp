@@ -790,6 +790,9 @@ class GGUFWriter:
     def add_indexer_top_k(self, top_k: int) -> None:
         self.add_uint32(Keys.Attention.Indexer.TOP_K.format(arch=self.arch), top_k)
 
+    def add_indexer_q_dim(self, q_dim: int) -> None:
+        self.add_uint32(Keys.Attention.Indexer.Q_DIM.format(arch=self.arch), q_dim)
+
     def add_max_alibi_bias(self, bias: float) -> None:
         self.add_float32(Keys.Attention.MAX_ALIBI_BIAS.format(arch=self.arch), bias)
 

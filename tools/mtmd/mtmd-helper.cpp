@@ -531,38 +531,17 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(mtmd_context * ctx, 
             stbi_image_free(data);
             return {result, nullptr};
         }
-        // otherwise, fallthrough to video decoding (if supported)
-    }
-
-    // last try: load as video
-#ifdef MTMD_VIDEO
-    if (!result) {
-        auto params = mtmd_helper_video_init_params_default();
-        auto video_ctx = mtmd_helper_video_init_from_buf(ctx, buf, len, params);
-        if (!video_ctx) {
-            LOG_ERR("%s: failed to decode buffer as either image/audio/video\n", __func__);
-            return {nullptr, nullptr};
-        }
-        result = mtmd_bitmap_init_lazy(ctx,
-            id.empty() ? nullptr : id.c_str(),
-            video_ctx,
-            [](size_t, void * user_data, mtmd_bitmap ** out_bitmap, char ** out_text) -> int {
-                auto * vctx = static_cast<mtmd_helper_video *>(user_data);
-                char * text = nullptr;
-                int ret = mtmd_helper_video_read_next(vctx, out_bitmap, &text);
-                *out_text = text; // heap-allocated by read_next; freed automatically by mtmd
-                return ret;
-            });
-         return {result, video_ctx};
-    }
-#else
-    if (!result) {
-        LOG_ERR("%s: failed to decode buffer as either image or audio (video support not compiled in)\n", __func__);
+        // Image decoding failed (e.g., WebP format not supported by STB)
+        // Don't fallthrough to video decoding - it's likely a static image with unsupported format
+        LOG_ERR("%s: failed to decode image (unsupported format? try converting to JPEG/PNG)\n", __func__);
         return {nullptr, nullptr};
     }
-#endif
 
-    // should not reach here
+    // Video decoding is only used for actual video files, not for static images
+    // This path should not be reached for images
+#ifdef MTMD_VIDEO
+    // Video loading is handled separately via different API
+#endif
     return {nullptr, nullptr};
 }
 
@@ -643,6 +622,8 @@ struct mtmd_helper_video {
         size_t written = fwrite(input_buf.data(), 1, input_buf.size(), f);
         LOG_DBG("%s: wrote %zu bytes, closing stdin\n", __func__, written);
         fclose(f);
+        // Set to NULL to prevent subprocess_destroy from closing it again
+        sp->stdin_file = nullptr;
     }
 
     bool probe(float fps_target_arg) {

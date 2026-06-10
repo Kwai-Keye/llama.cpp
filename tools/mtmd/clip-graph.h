@@ -9,7 +9,7 @@
 #include <vector>
 #include <functional>
 
-#define DEFAULT_INTERPOLATION_MODE (GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ANTIALIAS)
+#define DEFAULT_INTERPOLATION_MODE (GGML_SCALE_MODE_BILINEAR)
 
 struct build_vit_opts {
     ggml_tensor * attn_mask = nullptr;

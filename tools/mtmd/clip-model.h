@@ -126,6 +126,7 @@ struct clip_hparams {
 
     // legacy
     bool has_llava_projector = false;
+    bool has_packing_position_embedding = false;
     int minicpmv_version = 0;
     int32_t minicpmv_query_num = 0;         // MiniCPM-V query number
     int32_t insert_layer_id   = 0;          // MiniCPM-V 4.6 ViT merger insertion layer
@@ -360,6 +361,7 @@ struct clip_model {
     ggml_tensor * patch_embeddings_1 = nullptr;  // second Conv2D kernel when we decouple Conv3D along temporal dimension (Qwen2VL)
     ggml_tensor * patch_bias = nullptr;
     ggml_tensor * position_embeddings = nullptr;
+    ggml_tensor * packing_position_embd = nullptr;
     ggml_tensor * norm_embd_w = nullptr;
     ggml_tensor * norm_embd_b = nullptr;
 
