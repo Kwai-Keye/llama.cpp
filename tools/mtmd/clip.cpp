@@ -165,6 +165,8 @@ struct clip_ctx {
     bool is_allocated = false;
 
     bool debug_output_embeddings = false;
+    std::string dump_dir;
+    int dump_frame_idx = 0;
 
     // for measuring memory usage
     bool no_alloc = false;
@@ -222,6 +224,8 @@ struct clip_ctx {
         }
 
         debug_output_embeddings = std::getenv("MTMD_DEBUG_EMBEDDINGS") != nullptr;
+        const char * dump_env = std::getenv("KEYE_DUMP_DIR");
+        if (dump_env) dump_dir = dump_env;
     }
 
     ~clip_ctx() {
@@ -1539,7 +1543,7 @@ struct clip_model_loader {
                     {
                         hparams.rope_theta = 10000.0f;
                         hparams.n_merge = 2;
-                        hparams.image_resize_algo = RESIZE_ALGO_BILINEAR;
+                        hparams.image_resize_algo = RESIZE_ALGO_BILINEAR_PILLOW;
                         hparams.image_resize_pad  = PAD_NONE;
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
                         int has_packing_pe = 0;
@@ -4487,6 +4491,61 @@ bool clip_image_batch_encode(clip_ctx * ctx, int n_threads, const clip_image_f32
 
     LOG_DBG("%s: output embedding shape [%d, %d, %d]\n", __func__,
         (int)embeddings->ne[0], (int)embeddings->ne[1], (int)embeddings->ne[2]);
+
+    if (!ctx->dump_dir.empty()) {
+        bool is_first_frame = (ctx->dump_frame_idx == 0);
+        {
+            std::string mkdir_cmd = "mkdir -p " + ctx->dump_dir;
+            (void)system(mkdir_cmd.c_str());
+            std::string meta_path = ctx->dump_dir + "/llama_meta.txt";
+            FILE * mf = fopen(meta_path.c_str(), is_first_frame ? "w" : "a");
+            if (mf) {
+                if (is_first_frame) {
+                    fprintf(mf, "patch_size=%d\nn_embd=%lld\n",
+                            hparams.patch_size, (long long)embeddings->ne[0]);
+                }
+                fprintf(mf, "frame_%d: n_batch=%d nx=%d ny=%d n_patches=%d n_tokens=%lld\n",
+                        ctx->dump_frame_idx, n_batch_cur, image_size_width, image_size_height,
+                        (image_size_width/hparams.patch_size)*(image_size_height/hparams.patch_size),
+                        (long long)embeddings->ne[1]);
+                fclose(mf);
+            }
+        }
+        {
+            ggml_tensor * inp_raw_t = ggml_graph_get_tensor(gf, "inp_raw");
+            if (inp_raw_t && inp_raw_t->data) {
+                size_t n_elem = ggml_nelements(inp_raw_t);
+                std::vector<float> buf(n_elem);
+                ggml_backend_tensor_get(inp_raw_t, buf.data(), 0, ggml_nbytes(inp_raw_t));
+                std::string path = ctx->dump_dir + "/llama_pixels.bin";
+                FILE * f = fopen(path.c_str(), is_first_frame ? "wb" : "ab");
+                if (f) {
+                    fwrite(buf.data(), sizeof(float), n_elem, f);
+                    fclose(f);
+                    LOG_INF("%s: dumped inp_raw frame %d to %s (nelem=%zu, ne=[%lld,%lld,%lld,%lld])\n",
+                            __func__, ctx->dump_frame_idx, path.c_str(), n_elem,
+                            (long long)inp_raw_t->ne[0], (long long)inp_raw_t->ne[1],
+                            (long long)inp_raw_t->ne[2], (long long)inp_raw_t->ne[3]);
+                }
+            }
+        }
+        {
+            size_t n_elem = ggml_nelements(embeddings);
+            std::vector<float> buf(n_elem);
+            ggml_backend_tensor_get(embeddings, buf.data(), 0, ggml_nbytes(embeddings));
+            std::string path = ctx->dump_dir + "/llama_projector_out.bin";
+            FILE * f = fopen(path.c_str(), is_first_frame ? "wb" : "ab");
+            if (f) {
+                fwrite(buf.data(), sizeof(float), n_elem, f);
+                fclose(f);
+                LOG_INF("%s: dumped embeddings frame %d to %s (nelem=%zu, ne=[%lld,%lld,%lld,%lld])\n",
+                        __func__, ctx->dump_frame_idx, path.c_str(), n_elem,
+                        (long long)embeddings->ne[0], (long long)embeddings->ne[1],
+                        (long long)embeddings->ne[2], (long long)embeddings->ne[3]);
+            }
+        }
+        ctx->dump_frame_idx++;
+    }
 
     // copy output to user buffer if provided
     // if output is empty, skip the copy

@@ -694,7 +694,9 @@ server_tokens process_mtmd_prompt(mtmd_context * mctx, const std::string & promp
             video_params[i].apply_to(vip);
         }
 
-        auto out = mtmd_helper_bitmap_init_from_buf_ex(mctx, file.data(), file.size(), is_placeholder, vip);
+        auto out = (i < video_params.size() && !video_params[i].file_path.empty())
+            ? mtmd_helper_bitmap_init_from_file_ex(mctx, video_params[i].file_path.c_str(), is_placeholder, vip)
+            : mtmd_helper_bitmap_init_from_buf_ex(mctx, file.data(), file.size(), is_placeholder, vip);
         if (!out.bitmap) {
             throw std::runtime_error("Failed to load image or audio file");
         }
@@ -935,6 +937,87 @@ static void handle_media(
     }
 }
 
+static void parse_video_content(
+    json & p,
+    const std::string & obj_key,
+    const server_chat_params & opt,
+    std::vector<raw_buffer> & out_files,
+    std::vector<mtmd_preprocess_params> & out_preproc_params,
+    std::vector<video_request_params> & out_video_params)
+{
+    if (!opt.allow_video) {
+        throw std::runtime_error("video input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
+    }
+
+    json video_obj = json_value(p, obj_key, json::object());
+
+    std::string url = json_value(video_obj, "url", std::string());
+    bool use_file_path = false;
+    if (video_obj.contains("url")) {
+        if (string_starts_with(url, "file://")) {
+            use_file_path = true;
+        } else if (!string_starts_with(url, "http") && !string_starts_with(url, "data:") && !url.empty()) {
+            use_file_path = true;
+        }
+    }
+
+    if (video_obj.contains("url") && !use_file_path) {
+        handle_media(out_files, out_preproc_params, video_obj, opt.media_path);
+    } else if (use_file_path) {
+        out_files.push_back(raw_buffer());
+        out_preproc_params.push_back(mtmd_preprocess_params_default());
+    } else {
+        std::string data  = json_value(video_obj, "data", std::string());
+        auto decoded_data = base64_decode(data);
+        out_files.push_back(decoded_data);
+        out_preproc_params.push_back(mtmd_preprocess_params_default());
+    }
+
+    video_request_params vrp;
+    auto read_param = [&](const std::string & key, auto & out) {
+        if (p.contains(key)) {
+            if constexpr (std::is_same_v<std::decay_t<decltype(out)>, float>) {
+                if (p[key].is_number()) { out = p[key].get<float>(); return; }
+            } else if constexpr (std::is_same_v<std::decay_t<decltype(out)>, int64_t>) {
+                if (p[key].is_number_integer()) { out = p[key].get<int64_t>(); return; }
+            } else {
+                if (p[key].is_number_integer()) { out = p[key].get<int32_t>(); return; }
+            }
+        }
+        if (video_obj.contains(key)) {
+            if constexpr (std::is_same_v<std::decay_t<decltype(out)>, float>) {
+                if (video_obj[key].is_number()) { out = video_obj[key].get<float>(); }
+            } else if constexpr (std::is_same_v<std::decay_t<decltype(out)>, int64_t>) {
+                if (video_obj[key].is_number_integer()) { out = video_obj[key].get<int64_t>(); }
+            } else {
+                if (video_obj[key].is_number_integer()) { out = video_obj[key].get<int32_t>(); }
+            }
+        }
+    };
+    read_param("fps",               vrp.fps);
+    read_param("nframes",           vrp.n_frames);
+    read_param("n_frames",          vrp.n_frames);
+    read_param("min_frames",        vrp.min_frames);
+    read_param("max_frames",        vrp.max_frames);
+    read_param("min_pixels",        vrp.min_pixels);
+    read_param("max_pixels",        vrp.max_pixels);
+    read_param("video_total_pixels", vrp.video_total_pixels);
+
+    if (video_obj.contains("url")) {
+        if (string_starts_with(url, "file://")) {
+            std::string rel_path = url.substr(7);
+            vrp.file_path = (rel_path[0] == '/') ? rel_path : (opt.media_path + "/" + rel_path);
+        } else if (!string_starts_with(url, "http") && !string_starts_with(url, "data:")) {
+            vrp.file_path = (url[0] == '/') ? url : (opt.media_path.empty() ? url : opt.media_path + "/" + url);
+        }
+    }
+    out_video_params.push_back(vrp);
+
+    p["type"] = "media_marker";
+    p["text"] = get_media_marker();
+    p.erase(obj_key);
+}
+
 // used by /chat/completions endpoint
 json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
@@ -1064,97 +1147,10 @@ json oaicompat_chat_params_parse(
                 p.erase("input_audio");
 
             } else if (type == "input_video") {
-                if (!opt.allow_video) {
-                    throw std::runtime_error("video input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
-                }
-
-                json input_video  = json_value(p, "input_video", json::object());
-                if (input_video.contains("url")) {
-                    handle_media(out_files, out_preproc_params, input_video, opt.media_path);
-                } else {
-                    std::string data  = json_value(input_video, "data", std::string());
-                    auto decoded_data = base64_decode(data);
-                    out_files.push_back(decoded_data);
-                    out_preproc_params.push_back(mtmd_preprocess_params_default());
-                }
-
-                video_request_params vrp;
-                if (input_video.contains("fps") && input_video["fps"].is_number()) {
-                    vrp.fps_target = input_video["fps"].get<float>();
-                }
-                if (input_video.contains("n_frames") && input_video["n_frames"].is_number_integer()) {
-                    vrp.n_frames = input_video["n_frames"].get<int32_t>();
-                }
-                if (input_video.contains("min_frames") && input_video["min_frames"].is_number_integer()) {
-                    vrp.min_frames = input_video["min_frames"].get<int32_t>();
-                }
-                if (input_video.contains("max_frames") && input_video["max_frames"].is_number_integer()) {
-                    vrp.max_frames = input_video["max_frames"].get<int32_t>();
-                }
-                if (input_video.contains("min_pixels") && input_video["min_pixels"].is_number_integer()) {
-                    vrp.min_pixels = input_video["min_pixels"].get<int>();
-                }
-                if (input_video.contains("max_pixels") && input_video["max_pixels"].is_number_integer()) {
-                    vrp.max_pixels = input_video["max_pixels"].get<int>();
-                }
-                if (input_video.contains("video_total_pixels") && input_video["video_total_pixels"].is_number_integer()) {
-                    vrp.video_total_pixels = input_video["video_total_pixels"].get<int64_t>();
-                }
-                out_video_params.push_back(vrp);
-
-                p["type"] = "media_marker";
-                p["text"] = get_media_marker();
-                p.erase("input_video");
+                parse_video_content(p, "input_video", opt, out_files, out_preproc_params, out_video_params);
 
             } else if (type == "video_url") {
-                if (!opt.allow_video) {
-                    throw std::runtime_error("video input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
-                }
-
-                json video_url_obj = json_value(p, "video_url", json::object());
-                if (video_url_obj.contains("url")) {
-                    handle_media(out_files, out_preproc_params, video_url_obj, opt.media_path);
-                } else {
-                    std::string data  = json_value(video_url_obj, "data", std::string());
-                    auto decoded_data = base64_decode(data);
-                    out_files.push_back(decoded_data);
-                    out_preproc_params.push_back(mtmd_preprocess_params_default());
-                }
-
-                video_request_params vrp;
-                auto read_param = [&](const std::string & key, auto & out, bool is_float = false) {
-                    if (p.contains(key)) {
-                        if constexpr (std::is_same_v<std::decay_t<decltype(out)>, float>) {
-                            if (p[key].is_number()) { out = p[key].get<float>(); return; }
-                        } else if constexpr (std::is_same_v<std::decay_t<decltype(out)>, int64_t>) {
-                            if (p[key].is_number_integer()) { out = p[key].get<int64_t>(); return; }
-                        } else {
-                            if (p[key].is_number_integer()) { out = p[key].get<int32_t>(); return; }
-                        }
-                    }
-                    if (video_url_obj.contains(key)) {
-                        if constexpr (std::is_same_v<std::decay_t<decltype(out)>, float>) {
-                            if (video_url_obj[key].is_number()) { out = video_url_obj[key].get<float>(); }
-                        } else if constexpr (std::is_same_v<std::decay_t<decltype(out)>, int64_t>) {
-                            if (video_url_obj[key].is_number_integer()) { out = video_url_obj[key].get<int64_t>(); }
-                        } else {
-                            if (video_url_obj[key].is_number_integer()) { out = video_url_obj[key].get<int32_t>(); }
-                        }
-                    }
-                };
-                read_param("fps",             vrp.fps_target);
-                read_param("nframes",         vrp.n_frames);
-                read_param("n_frames",        vrp.n_frames);
-                read_param("min_frames",      vrp.min_frames);
-                read_param("max_frames",      vrp.max_frames);
-                read_param("min_pixels",      vrp.min_pixels);
-                read_param("max_pixels",      vrp.max_pixels);
-                read_param("video_total_pixels", vrp.video_total_pixels);
-                out_video_params.push_back(vrp);
-
-                p["type"] = "media_marker";
-                p["text"] = get_media_marker();
-                p.erase("video_url");
+                parse_video_content(p, "video_url", opt, out_files, out_preproc_params, out_video_params);
 
             } else if (type != "text") {
                 throw std::invalid_argument("unsupported content[].type");

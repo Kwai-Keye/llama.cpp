@@ -254,16 +254,17 @@ llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt,
 size_t validate_utf8(const std::string& text);
 
 struct video_request_params {
-    float    fps_target = 0.0f;
+    float    fps = 0.0f;
     int32_t  n_frames = 0;
     int32_t  min_frames = 0;
     int32_t  max_frames = 0;
     int      min_pixels = -1;
     int      max_pixels = -1;
     int64_t  video_total_pixels = -1;
+    std::string file_path;
 
     void apply_to(mtmd_helper_video_init_params & vip) const {
-        if (fps_target > 0.0f)       vip.fps_target       = fps_target;
+        if (fps > 0.0f)             vip.fps              = fps;
         if (n_frames > 0)            vip.n_frames         = n_frames;
         if (min_frames > 0)          vip.min_frames       = min_frames;
         if (max_frames > 0)          vip.max_frames       = max_frames;

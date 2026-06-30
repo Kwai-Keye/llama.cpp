@@ -14,6 +14,9 @@
 #include <algorithm>
 #include <cinttypes>
 #include <vector>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 //#define MTMD_AUDIO_DEBUG
 
@@ -394,6 +397,52 @@ int32_t mtmd_helper_eval_chunk_single(mtmd_context * ctx,
         LOG_INF("%s slice encoded in %" PRId64 " ms\n", name, ggml_time_ms() - t0);
 
         float * embd = mtmd_get_output_embd(ctx);
+
+        // KEYE: dump/inject visual embeddings for cross-injection experiment
+        {
+            int32_t n_tokens_chunk = mtmd_input_chunk_get_n_tokens(chunk);
+            const llama_model * model = llama_get_model(lctx);
+            int n_mmproj_embd = llama_model_n_embd_inp(model);
+
+            const char * dump_path = std::getenv("KEYE_DUMP_VISUAL_EMBD");
+            if (dump_path && dump_path[0] != '\0') {
+                static int chunk_idx = 0;
+                char path[512];
+                snprintf(path, sizeof(path), "%s_chunk%d.bin", dump_path, chunk_idx);
+                FILE * f = std::fopen(path, "wb");
+                if (f) {
+                    std::fwrite(&n_tokens_chunk, sizeof(int32_t), 1, f);
+                    std::fwrite(&n_mmproj_embd, sizeof(int32_t), 1, f);
+                    std::fwrite(embd, sizeof(float), (size_t)n_tokens_chunk * n_mmproj_embd, f);
+                    std::fclose(f);
+                    LOG_INF("KEYE: dumped visual embd to %s (n_tokens=%d, n_embd=%d)\n", path, n_tokens_chunk, n_mmproj_embd);
+                }
+                chunk_idx++;
+            }
+
+            const char * inject_path = std::getenv("KEYE_INJECT_VISUAL_EMBD");
+            if (inject_path && inject_path[0] != '\0') {
+                static int inject_idx = 0;
+                char path[512];
+                snprintf(path, sizeof(path), "%s_chunk%d.bin", inject_path, inject_idx);
+                FILE * f = std::fopen(path, "rb");
+                if (f) {
+                    int32_t f_n_tokens, f_n_embd;
+                    std::fread(&f_n_tokens, sizeof(int32_t), 1, f);
+                    std::fread(&f_n_embd, sizeof(int32_t), 1, f);
+                    if (f_n_tokens == n_tokens_chunk && f_n_embd == n_mmproj_embd) {
+                        std::fread(embd, sizeof(float), (size_t)f_n_tokens * f_n_embd, f);
+                        LOG_INF("KEYE: injected visual embd from %s (n_tokens=%d, n_embd=%d)\n", path, f_n_tokens, f_n_embd);
+                    } else {
+                        LOG_ERR("KEYE: inject mismatch! expected (%d,%d) got (%d,%d)\n",
+                                n_tokens_chunk, n_mmproj_embd, f_n_tokens, f_n_embd);
+                    }
+                    std::fclose(f);
+                }
+                inject_idx++;
+            }
+        }
+
         ret = mtmd_helper_decode_image_chunk(ctx, lctx, chunk, embd, n_past, seq_id, n_batch, new_n_past, nullptr, nullptr);
         if (ret != 0) {
             LOG_ERR("failed to decode %s\n", name);
@@ -561,6 +610,9 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf_ex(mtmd_context * ct
             LOG_ERR("%s: failed to decode buffer as either image/audio/video\n", __func__);
             return {nullptr, nullptr};
         }
+        if (!id.empty()) {
+            mtmd_helper_video_set_id(video_ctx, id.c_str());
+        }
         result = mtmd_bitmap_init_lazy(ctx,
             id.empty() ? nullptr : id.c_str(),
             video_ctx,
@@ -628,6 +680,101 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(mtmd_context * ctx,
     return mtmd_helper_bitmap_init_from_buf(ctx, buf.data(), buf.size(), placeholder);
 }
 
+mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file_ex(mtmd_context * ctx, const char * fname, bool placeholder, mtmd_helper_video_init_params video_params) {
+#ifdef _WIN32
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, fname, -1, NULL, 0);
+    if (!wlen) {
+        LOG_ERR("Unable to convert filename to UTF-16: %s\n", fname);
+        return {nullptr, nullptr};
+    }
+    std::vector<wchar_t> wfname(wlen);
+    wlen = MultiByteToWideChar(CP_UTF8, 0, fname, -1, wfname.data(), wlen);
+    if (!wlen) {
+        LOG_ERR("Unable to convert filename to UTF-16: %s\n", fname);
+        return {nullptr, nullptr};
+    }
+    FILE * f = _wfopen(wfname.data(), L"rb");
+#else
+    FILE * f = fopen(fname, "rb");
+#endif
+    if (!f) {
+        LOG_ERR("Unable to open file %s: %s\n", fname, strerror(errno));
+        return {nullptr, nullptr};
+    }
+
+    std::vector<unsigned char> buf;
+    fseek(f, 0, SEEK_END);
+    long file_size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (file_size < 0) {
+        LOG_ERR("Failed to get file size of %s\n", fname);
+        fclose(f);
+        return {nullptr, nullptr};
+    }
+    buf.resize(file_size);
+    size_t n_read = fread(buf.data(), 1, file_size, f);
+    fclose(f);
+    if (n_read != (size_t)file_size) {
+        LOG_ERR("Failed to read entire file %s\n", fname);
+        return {nullptr, nullptr};
+    }
+
+    std::string id;
+    if (!placeholder) {
+        id = fnv_hash(buf.data(), buf.size());
+    }
+
+    if (audio_helpers::is_audio_file((const char *)buf.data(), buf.size())) {
+        std::vector<float> pcmf32;
+        const int sample_rate = mtmd_get_audio_sample_rate(ctx);
+        if (sample_rate < 0) {
+            LOG_ERR("This model does not support audio input\n");
+            return {nullptr, nullptr};
+        }
+        if (!audio_helpers::decode_audio_from_buf(buf.data(), buf.size(), sample_rate, pcmf32)) {
+            LOG_ERR("Unable to read WAV audio file from buffer\n");
+            return {nullptr, nullptr};
+        }
+        mtmd_bitmap * result = mtmd_bitmap_init_from_audio(pcmf32.size(), placeholder ? nullptr : pcmf32.data());
+        mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
+        return {result, nullptr};
+    }
+
+    int nx, ny, nc;
+    auto * data = stbi_load_from_memory(buf.data(), buf.size(), &nx, &ny, &nc, 3);
+    if (data) {
+        mtmd_bitmap * result = mtmd_bitmap_init(nx, ny, placeholder ? nullptr : data);
+        mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
+        stbi_image_free(data);
+        return {result, nullptr};
+    }
+
+#ifdef MTMD_VIDEO
+    auto video_ctx = mtmd_helper_video_init(ctx, fname, video_params);
+    if (!video_ctx) {
+        LOG_ERR("%s: failed to decode file %s as either image/audio/video\n", __func__, fname);
+        return {nullptr, nullptr};
+    }
+    if (!id.empty()) {
+        mtmd_helper_video_set_id(video_ctx, id.c_str());
+    }
+    mtmd_bitmap * result = mtmd_bitmap_init_lazy(ctx,
+        id.empty() ? nullptr : id.c_str(),
+        video_ctx,
+        [](size_t, void * user_data, mtmd_bitmap ** out_bitmap, char ** out_text) -> int {
+            auto * vctx = static_cast<mtmd_helper_video *>(user_data);
+            char * text = nullptr;
+            int ret = mtmd_helper_video_read_next(vctx, out_bitmap, &text);
+            *out_text = text;
+            return ret;
+        });
+    return {result, video_ctx};
+#else
+    LOG_ERR("%s: failed to decode file %s as either image or audio (video support not compiled in)\n", __func__, fname);
+    return {nullptr, nullptr};
+#endif
+}
+
 bool mtmd_helper_support_video(mtmd_context * ctx) {
 #ifdef MTMD_VIDEO
     return mtmd_support_vision(ctx);
@@ -654,6 +801,7 @@ struct mtmd_helper_video {
     bool use_index_extraction = false;
     mtmd_helper_video_info info = {};
     std::string vf_str;
+    std::string video_id;
 
     // RAII wrapper for managing subprocess
     struct subprocess_handle {
@@ -707,6 +855,8 @@ struct mtmd_helper_video {
     float       next_timestamp_ms     = 0.0f; // next elapsed-ms threshold at which to emit
 
     std::vector<uint8_t> frame_buf;
+    std::vector<uint8_t> discard_buf;
+    int32_t pts_frame_counter = 0;
     std::string pending_text; // text queued to be returned before the next frame
     bool        start_emitted = false;
 
@@ -714,7 +864,7 @@ struct mtmd_helper_video {
 
     static int32_t smart_nframes(const mtmd_helper_video_init_params & p,
                                   int32_t total_frames, float video_fps, int image_factor) {
-        float fps = p.fps_target > 0.0f ? p.fps_target : video_fps;
+        float fps = p.fps > 0.0f ? p.fps : video_fps;
         fps = std::min(fps, video_fps);
         int fps_nframes = (int)((float)total_frames / video_fps * fps);
 
@@ -736,7 +886,6 @@ struct mtmd_helper_video {
             total_frames
         });
         int min_f = p.min_frames > 0 ? p.min_frames : 2;
-        min_f = std::max(min_f, min_frames_by_pixels);
 
         if (p.n_frames > 0) {
             return std::min(std::max(p.n_frames, min_f), max_f);
@@ -773,13 +922,7 @@ struct mtmd_helper_video {
         return left * image_factor * image_factor;
     }
 
-    static int64_t get_video_total_pixels_by_duration(float duration, int64_t base_total_pixels) {
-        static bool enable_adaptive = []() {
-            const char * env = getenv("ENABLE_ADAPTIVE_VIDEO_TOKEN");
-            if (!env) return false;
-            std::string val(env);
-            return val != "0" && val != "False" && val != "false";
-        }();
+    static int64_t get_video_total_pixels_by_duration(float duration, int64_t base_total_pixels, bool enable_adaptive) {
         if (!enable_adaptive) return base_total_pixels;
         if (duration <= 259)  return (int64_t)(0.09 * base_total_pixels);
         if (duration <= 518)  return (int64_t)(0.18 * base_total_pixels);
@@ -866,7 +1009,7 @@ struct mtmd_helper_video {
 
         int64_t eff_total_pixels = params.video_total_pixels;
         if (eff_total_pixels > 0) {
-            eff_total_pixels = get_video_total_pixels_by_duration(duration, eff_total_pixels);
+            eff_total_pixels = get_video_total_pixels_by_duration(duration, eff_total_pixels, params.enable_adaptive_video_token);
         }
 
         mtmd_helper_video_init_params eff_params = params;
@@ -878,6 +1021,13 @@ struct mtmd_helper_video {
 
         if (use_index_extraction && computed_n_frames > 0 && total_frames > 0) {
             frame_indices = linspace_indices(total_frames, computed_n_frames);
+            fprintf(stderr, "[KEYE_DUMP] video probe: total_frames=%d, n_frames=%d, fps=%.4f, duration=%.4f\n",
+                    total_frames, computed_n_frames, orig_fps, duration);
+            fprintf(stderr, "[KEYE_DUMP] frame_indices: ");
+            for (int i = 0; i < (int)frame_indices.size(); i++) {
+                fprintf(stderr, "%d ", frame_indices[i]);
+            }
+            fprintf(stderr, "\n");
         } else {
             frame_indices.clear();
         }
@@ -903,6 +1053,7 @@ struct mtmd_helper_video {
                 computed_n_frames, info.max_pixels_per_frame);
 
         frame_buf.resize((size_t)width * height * 3);
+        discard_buf.resize((size_t)width * height * 3);
         return true;
     }
 
@@ -958,9 +1109,44 @@ struct mtmd_helper_video {
         return sp.alive;
     }
 
+    bool start_ffmpeg_pts_indexed() {
+        std::vector<const char *> cmd;
+        cmd.push_back(ffmpeg_bin.c_str());
+
+        cmd.push_back("-nostdin");
+        cmd.push_back("-i");
+        cmd.push_back(is_buf_input() ? "cache:pipe:0" : path.c_str());
+
+        cmd.push_back("-f");
+        cmd.push_back("rawvideo");
+        cmd.push_back("-pix_fmt");
+        cmd.push_back("rgb24");
+        cmd.push_back("pipe:1");
+        cmd.push_back("-loglevel");
+        cmd.push_back("error");
+        cmd.push_back(nullptr);
+
+        LOG_DBG("%s: launching (PTS-indexed, %zu target frames out of %d total):", __func__, frame_indices.size(), info.total_frames);
+        for (size_t i = 0; cmd[i]; i++) { LOG_DBG(" %s", cmd[i]); }
+        LOG_DBG("\n");
+
+        pts_frame_counter = 0;
+
+        int ret = subprocess_create(
+            cmd.data(),
+            subprocess_option_search_user_path | subprocess_option_inherit_environment,
+            &sp.proc);
+
+        sp.alive = (ret == 0);
+        if (sp.alive && is_buf_input()) {
+            sp.start_feeder(input_buf);
+        }
+        return sp.alive;
+    }
+
     bool start_ffmpeg(float seek_seconds) {
         if (use_index_extraction && !frame_indices.empty()) {
-            return start_ffmpeg_indexed(frame_indices);
+            return start_ffmpeg_pts_indexed();
         }
 
         char seek_buf[64];
@@ -989,8 +1175,8 @@ struct mtmd_helper_video {
             cmd.push_back(seek_buf);
         }
 
-        if (params.fps_target > 0.0f) {
-            snprintf(fps_buf, sizeof(fps_buf), "fps=%.6f", params.fps_target);
+        if (params.fps > 0.0f) {
+            snprintf(fps_buf, sizeof(fps_buf), "fps=%.6f", params.fps);
             cmd.push_back("-vf");
             cmd.push_back(fps_buf);
         }
@@ -1035,6 +1221,24 @@ struct mtmd_helper_video {
 
         FILE * fp = sp.stdout_pipe();
         const size_t frame_size = (size_t)info.width * info.height * 3;
+
+        if (use_index_extraction && current_frame < (int32_t)frame_indices.size()) {
+            int32_t target = frame_indices[current_frame];
+            int32_t skip_count = target - pts_frame_counter;
+            for (int32_t s = 0; s < skip_count; s++) {
+                size_t total_read = 0;
+                while (total_read < frame_size) {
+                    size_t n = fread(discard_buf.data(), 1, frame_size - total_read, fp);
+                    if (n == 0) {
+                        sp.alive = false;
+                        return nullptr;
+                    }
+                    total_read += n;
+                }
+                pts_frame_counter++;
+            }
+        }
+
         LOG_DBG("%s: reading frame %d, expecting %zu bytes (%ux%u)\n",
                 __func__, current_frame, frame_size, info.width, info.height);
 
@@ -1042,7 +1246,6 @@ struct mtmd_helper_video {
         while (total_read < frame_size) {
             size_t n = fread(frame_buf.data() + total_read, 1, frame_size - total_read, fp);
             if (n == 0) {
-                // clean EOF only if no bytes read yet; partial frame is an error
                 LOG_DBG("%s: fread returned 0 after %zu/%zu bytes (ferror=%d)\n",
                         __func__, total_read, frame_size, ferror(fp));
                 sp.alive = false;
@@ -1053,13 +1256,15 @@ struct mtmd_helper_video {
 
         LOG_DBG("%s: frame %d read OK\n", __func__, current_frame);
         mtmd_bitmap * bm = mtmd_bitmap_init(info.width, info.height, frame_buf.data());
+        if (!video_id.empty()) {
+            std::string frame_id = video_id + ":" + std::to_string(current_frame);
+            mtmd_bitmap_set_id(bm, frame_id.c_str());
+        }
         if (info.max_pixels_per_frame > 0) {
             mtmd_preprocess_params pp = mtmd_bitmap_get_preprocess_params(bm);
             pp.max_pixels = info.max_pixels_per_frame;
             mtmd_bitmap_set_preprocess_params(bm, &pp);
         }
-        // timestamp: indexed extraction uses original frame index / fps for accuracy;
-        // non-indexed mode (fps filter) uses uniform distribution over computed_n_frames
         if (info.duration > 0.0f && computed_n_frames > 0) {
             float timestamp = (float)current_frame * info.duration / (float)computed_n_frames;
             mtmd_bitmap_set_timestamp(bm, timestamp);
@@ -1071,6 +1276,9 @@ struct mtmd_helper_video {
                 timestamp = (float)current_frame / info.fps;
             }
             mtmd_bitmap_set_timestamp(bm, timestamp);
+        }
+        if (use_index_extraction) {
+            pts_frame_counter++;
         }
         current_frame++;
         return bm;
@@ -1138,7 +1346,7 @@ struct mtmd_helper_video {
 
 mtmd_helper_video_init_params mtmd_helper_video_init_params_default() {
     return {
-        /* fps_target             */ 4.0f,
+        /* fps                    */ -1.0f,
         /* n_frames               */ 0,
         /* min_frames             */ 0,
         /* max_frames             */ 0,
@@ -1148,12 +1356,13 @@ mtmd_helper_video_init_params mtmd_helper_video_init_params_default() {
         /* ffmpeg_bin_dir         */ nullptr,
         /* timestamp_interval_ms  */ 5000,
         /* use_index_extraction   */ false,
+        /* enable_adaptive_video_token */ false,
     };
 }
 
 mtmd_helper_video_init_params mtmd_helper_video_init_params_keyevl2_default() {
     return {
-        /* fps_target             */ 2.0f,
+        /* fps                    */ 2.0f,
         /* n_frames               */ 0,
         /* min_frames             */ 2,
         /* max_frames             */ 0,
@@ -1163,6 +1372,7 @@ mtmd_helper_video_init_params mtmd_helper_video_init_params_keyevl2_default() {
         /* ffmpeg_bin_dir         */ nullptr,
         /* timestamp_interval_ms  */ 0,
         /* use_index_extraction   */ true,
+        /* enable_adaptive_video_token */ false,
     };
 }
 
@@ -1188,15 +1398,19 @@ static std::string video_resolve_bin(const char * bin_dir, const char * name) {
 
 #ifdef MTMD_VIDEO
 static void apply_keyevl2_defaults(mtmd_context * mctx, mtmd_helper_video_init_params & params, mtmd_helper_video * ctx) {
-    if (!mtmd_helper_support_video_timestamp_text(mctx)) return;
+    if (!mtmd_helper_support_video_timestamp_text(mctx)) {
+        if (params.fps <= 0.0f) params.fps = 4.0f;
+        return;
+    }
     auto keyevl2_defaults = mtmd_helper_video_init_params_keyevl2_default();
-    if (params.fps_target <= 0.0f)       params.fps_target       = keyevl2_defaults.fps_target;
+    if (params.fps <= 0.0f)             params.fps              = keyevl2_defaults.fps;
     if (params.min_frames <= 0)          params.min_frames       = keyevl2_defaults.min_frames;
     if (params.min_pixels <= 0)          params.min_pixels        = keyevl2_defaults.min_pixels;
     if (params.max_pixels <= 0)          params.max_pixels        = keyevl2_defaults.max_pixels;
     if (params.video_total_pixels <= 0)  params.video_total_pixels = keyevl2_defaults.video_total_pixels;
     if (!params.use_index_extraction)    params.use_index_extraction = true;
     params.timestamp_interval_ms = 0;
+    params.enable_adaptive_video_token = false;
     ctx->prompt_start = "";
 }
 
@@ -1295,6 +1509,16 @@ int32_t mtmd_helper_video_read_next(mtmd_helper_video * ctx,
 #ifdef MTMD_VIDEO
     if (!ctx) return -2;
     return ctx->read_next(out_bitmap, out_text);
+#else
+    GGML_ASSERT(false && "video is not supported in this build (MTMD_VIDEO is set to OFF)");
+#endif
+}
+
+void mtmd_helper_video_set_id(mtmd_helper_video * ctx, const char * id) {
+#ifdef MTMD_VIDEO
+    if (ctx && id) {
+        ctx->video_id = id;
+    }
 #else
     GGML_ASSERT(false && "video is not supported in this build (MTMD_VIDEO is set to OFF)");
 #endif

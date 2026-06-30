@@ -63,6 +63,7 @@ ggml_cgraph * clip_graph_keyevl2::build() {
         add_pos);
 
     cb(cur, "vit_out", -1);
+    ggml_set_output(cur); // prevent ggml-alloc from reusing vit_out buffer
 
     // 5. Projector: spatial merge (2x2) then MLP
     // Matches sglang's Projector.forward():
@@ -105,6 +106,7 @@ ggml_cgraph * clip_graph_keyevl2::build() {
         batch_size);
 
     cb(cur, "spatial_merge_out", -1);
+    ggml_set_output(cur); // prevent ggml-alloc from reusing buffer
 
     // pre_norm (LayerNorm)
     if (model.mm_input_norm_w) {

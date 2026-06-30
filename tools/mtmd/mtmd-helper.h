@@ -54,8 +54,11 @@ MTMD_API struct mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(mtm
 // this function is thread-safe
 MTMD_API struct mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(mtmd_context * ctx, const unsigned char * buf, size_t len, bool placeholder);
 
-// same as above, but with custom video init params (e.g. fps_target)
+// same as above, but with custom video init params (e.g. fps)
 MTMD_API struct mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf_ex(mtmd_context * ctx, const unsigned char * buf, size_t len, bool placeholder, struct mtmd_helper_video_init_params video_params);
+
+// same as init_from_file, but with custom video init params and uses file path for video (avoids cache:pipe:0 issues)
+MTMD_API struct mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file_ex(mtmd_context * ctx, const char * fname, bool placeholder, struct mtmd_helper_video_init_params video_params);
 
 // helper to count the total number of tokens from a list of chunks, useful to keep track of KV cache
 MTMD_API size_t mtmd_helper_get_n_tokens(const mtmd_input_chunks * chunks);
@@ -63,6 +66,9 @@ MTMD_API size_t mtmd_helper_get_n_tokens(const mtmd_input_chunks * chunks);
 // helper to count the total position of tokens from a list of chunks, useful to keep track of n_past
 // normally, n_pos is equal to n_tokens, but for M-RoPE it is different
 MTMD_API llama_pos mtmd_helper_get_n_pos(const mtmd_input_chunks * chunks);
+
+// Set the video ID on a video context (used for KV cache tracking of per-frame bitmaps)
+MTMD_API void mtmd_helper_video_set_id(mtmd_helper_video * ctx, const char * id);
 
 // helper to get the list of relative positions corresponding to the embedding tokens, to be used by M-RoPE
 // out_pos must have length == mtmd_helper_get_n_tokens(image)
@@ -130,7 +136,7 @@ struct mtmd_helper_video_info {
 };
 
 struct mtmd_helper_video_init_params {
-    float    fps_target;            // desired output fps; <= 0 means use the video's native fps
+    float    fps;                   // desired output fps; <= 0 means use the video's native fps
     int32_t  n_frames;             // explicit frame count; <= 0 means compute from fps
     int32_t  min_frames;           // minimum number of frames; <= 0 means default (2)
     int32_t  max_frames;           // maximum number of frames; <= 0 means unlimited
@@ -140,6 +146,7 @@ struct mtmd_helper_video_init_params {
     const char * ffmpeg_bin_dir;    // directory containing ffmpeg/ffprobe binaries; NULL means search PATH
     int64_t  timestamp_interval_ms; // interval for timestamp text chunks; <= 0 means disabled
     bool     use_index_extraction;  // true = select filter (linspace); false = fps filter
+    bool     enable_adaptive_video_token; // true = scale video_total_pixels by duration (KeyeVL2 default)
 };
 
 MTMD_API struct mtmd_helper_video_init_params mtmd_helper_video_init_params_default(void);
